@@ -25,7 +25,6 @@ import sqlite3
 import logging
 
 import ccxt
-import pandas as pd
 import requests
 
 # ---------- Config (environment variables) ----------
@@ -127,34 +126,54 @@ def blocked(symbol):
     return row is not None
 
 
-# ---------- Indicators ----------
-def ema(s, n):
-    return s.ewm(span=n, adjust=False).mean()
+# ---------- Indicators (pure Python: no pandas/numpy needed) ----------
+def _ewm_last(values, alpha):
+    """Exponential moving average (same as pandas ewm(adjust=False)); None entries are skipped."""
+    prev = None
+    for x in values:
+        if x is None:
+            continue
+        prev = x if prev is None else alpha * x + (1 - alpha) * prev
+    return prev
 
 
-def rsi(close, n=14):
-    d = close.diff()
-    gain = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    loss = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + gain / loss)
+def ema_last(values, n):
+    return _ewm_last(values, 2 / (n + 1))
 
 
-def atr(df, n=14):
-    pc = df["close"].shift()
-    tr = pd.concat(
-        [df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1
-    ).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
+def rsi_last(closes, n=14):
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    g, l = _ewm_last(gains, 1 / n), _ewm_last(losses, 1 / n)
+    if g is None or l is None:
+        return float("nan")
+    if l == 0:
+        return 100.0 if g > 0 else float("nan")
+    return 100 - 100 / (1 + g / l)
+
+
+def atr_last(candles, n=14):
+    tr = []
+    for i, c in enumerate(candles):                     # candle = [ts, open, high, low, close, volume]
+        if i == 0:
+            tr.append(c[2] - c[3])
+        else:
+            pc = candles[i - 1][4]
+            tr.append(max(c[2] - c[3], abs(c[2] - pc), abs(c[3] - pc)))
+    return _ewm_last(tr, 1 / n)
 
 
 # ---------- Data ----------
 def get_raw(symbol, timeframe, limit=100):
-    raw = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
-    return pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
+    """Candles as lists [ts, open, high, low, close, volume]; the last one is still forming."""
+    return ex.fetch_ohlcv(symbol, timeframe, limit=limit)
 
 
 def get_df(symbol, timeframe, limit=100):
-    return get_raw(symbol, timeframe, limit).iloc[:-1].reset_index(drop=True)  # closed candles only
+    return get_raw(symbol, timeframe, limit)[:-1]       # closed candles only
 
 
 EXCLUDE = {  # not crypto assets you want to scalp: stablecoins, gold tokens, wrapped/staked copies
@@ -292,8 +311,9 @@ def analyze(symbol):
     m15 = get_df(symbol, "15m")
     if len(m15) < 60:
         return None
-    e_fast, e_slow = ema(m15["close"], 9).iloc[-1], ema(m15["close"], 21).iloc[-1]
-    c15 = m15["close"].iloc[-1]
+    closes15 = [c[4] for c in m15]
+    e_fast, e_slow = ema_last(closes15, 9), ema_last(closes15, 21)
+    c15 = closes15[-1]
     if e_fast > e_slow and c15 > e_fast:
         trend = "up"
     elif e_fast < e_slow and c15 < e_fast:
@@ -302,34 +322,38 @@ def analyze(symbol):
         return None
 
     raw5 = get_raw(symbol, "5m")
-    m5 = raw5.iloc[:-1].reset_index(drop=True)
-    forming = raw5.iloc[-1]
+    m5, forming = raw5[:-1], raw5[-1]
     if len(m5) < 40:
         return None
-    last = m5.iloc[-1]
-    prior = m5.iloc[-(BREAKOUT_N + 1):-1]
-    rng = last["high"] - last["low"]
-    if rng <= 0:
+    last = m5[-1]
+    prior = m5[-(BREAKOUT_N + 1):-1]
+    _, o, h, l, c, v = last
+    rng = h - l
+    avg_vol = sum(x[5] for x in prior) / len(prior)
+    if rng <= 0 or avg_vol <= 0:
         return None
-    body = (last["close"] - last["open"]) / rng
-    vol_ratio = last["volume"] / prior["volume"].mean()
-    r14 = rsi(m5["close"]).iloc[-1]
-    a = atr(m5).iloc[-1]
-    stretch = abs(last["close"] - ema(m5["close"], 20).iloc[-1]) / a
+    body = (c - o) / rng
+    vol_ratio = v / avg_vol
+    closes5 = [x[4] for x in m5]
+    r14 = rsi_last(closes5)
+    a = atr_last(m5)
+    if not a or a <= 0:
+        return None
+    stretch = abs(c - ema_last(closes5, 20)) / a
 
     side = None
-    if (trend == "up" and last["close"] > prior["high"].max() and body >= BODY_MIN
+    if (trend == "up" and c > max(x[2] for x in prior) and body >= BODY_MIN
             and vol_ratio >= VOL_SPIKE and 52 <= r14 <= 85 and stretch <= MAX_STRETCH):
         side = "LONG"
-    elif (trend == "down" and last["close"] < prior["low"].min() and body <= -BODY_MIN
+    elif (trend == "down" and c < min(x[3] for x in prior) and body <= -BODY_MIN
             and vol_ratio >= VOL_SPIKE and 15 <= r14 <= 48 and stretch <= MAX_STRETCH):
         side = "SHORT"
     if not side:
         return None
 
-    px = float(forming["close"])                       # current price = realistic entry
+    px = float(forming[4])                              # current price = realistic entry
     risk_dist = max(SL_ATR * a, px * MIN_STOP_PCT)
-    if abs(px - last["close"]) > 0.5 * risk_dist:       # price already ran away: skip stale signal
+    if abs(px - c) > 0.5 * risk_dist:                   # price already ran away: skip stale signal
         return None
     sign = 1 if side == "LONG" else -1
     return {
@@ -337,7 +361,7 @@ def analyze(symbol):
         "sl": px - sign * risk_dist,
         "tp": px + sign * TP_R * risk_dist,
         "rsi": float(r14), "vol_ratio": float(vol_ratio), "trend": trend,
-        "bar_close_ms": int(forming["ts"]) + TF_MS,      # judge exits from the next candle on
+        "bar_close_ms": int(forming[0]) + TF_MS,         # judge exits from the next candle on
     }
 
 
@@ -360,14 +384,13 @@ def update_open_trades():
     now = time.time()
     for tid, ts, sym, side, entry, sl, tp, qty, notional, lev, margin, bar_close in rows:
         try:
-            df = get_df(sym, "5m", limit=100)
-            df = df[df["ts"] >= bar_close]
+            candles = [c for c in get_df(sym, "5m", limit=100) if c[0] >= bar_close]
             status, exit_px = None, None
-            for _, c in df.iterrows():
+            for c in candles:                    # c = [ts, open, high, low, close, volume]
                 if side == "LONG":
-                    hit_sl, hit_tp = c["low"] <= sl, c["high"] >= tp
+                    hit_sl, hit_tp = c[3] <= sl, c[2] >= tp
                 else:
-                    hit_sl, hit_tp = c["high"] >= sl, c["low"] <= tp
+                    hit_sl, hit_tp = c[2] >= sl, c[3] <= tp
                 if hit_sl:                       # both in one candle -> assume stop first
                     status, exit_px = "sl", sl
                     break
@@ -375,11 +398,11 @@ def update_open_trades():
                     status, exit_px = "tp", tp
                     break
             if status is None and now - ts >= EXPIRY_HOURS * 3600:
-                if df.empty:
+                if not candles:
                     db.execute("UPDATE trades SET status='unknown', closed_ts=? WHERE id=?", (now, tid))
                     db.commit()
                     continue
-                status, exit_px = "expired", float(df["close"].iloc[-1])
+                status, exit_px = "expired", float(candles[-1][4])
             if not status:
                 continue
 
@@ -609,6 +632,17 @@ def handle_commands():
 
 
 # ---------- Main loop ----------
+def idle(seconds):
+    """Wait between scans, but answer Telegram commands every ~5s so replies feel instant (always-on mode)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            handle_commands()
+        except Exception as e:
+            log.warning("command check failed: %s", e)
+        time.sleep(max(0, min(5, end - time.time())))
+
+
 def scan_once():
     handle_commands()                                      # answer your Telegram commands
     update_open_trades()                                   # settle earlier trades first
@@ -649,10 +683,10 @@ if __name__ == "__main__":
             send_telegram(f"✅ Manual scan complete on {EXCHANGE}: {SCANNED} of the top {TOP_N} coins by market cap have a USDT perpetual and were scanned. Max-leverage data for {len(LEV_MAP)} coins (source: {LEV_LABEL}).")
             maybe_send_summary(force=True)
         raise SystemExit(0)
-    send_telegram(f"✅ Scalper started on {EXCHANGE} (top {TOP_N}, every {SCAN_EVERY_SEC}s)")
+    send_telegram(f"✅ Scalper started on {EXCHANGE} (top {TOP_N}, every {SCAN_EVERY_SEC}s). Send /help for commands.")
     while True:
         try:
             scan_once()
         except Exception as e:
             log.error("Scan failed: %s", e)
-        time.sleep(SCAN_EVERY_SEC)
+        idle(SCAN_EVERY_SEC)
