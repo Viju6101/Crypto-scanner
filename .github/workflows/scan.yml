@@ -27,8 +27,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: scalp.db
-          key: scalp-${{ github.run_id }}
-          restore-keys: scalp-
+          key: scalp3-${{ github.run_id }}
+          restore-keys: scalp3-
 
       - name: Run scalper
         run: python scalper.py
@@ -36,5 +36,7 @@ jobs:
           ONCE: "1"
           EXCHANGE: okx
           TOP_N: "100"
+          LEV_SOURCE: "bybit"
+          LEV_OVERRIDES: ""
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
