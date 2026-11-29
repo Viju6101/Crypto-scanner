@@ -6,7 +6,8 @@ Universe: top 150 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetu
   Stablecoins, gold tokens, wrapped/staked coins, and non-crypto (stock/commodity) contracts are excluded.
 
 Two setups (max hold 4 hours), both need the 15m trend (EMA9 vs EMA21) to agree:
-  1. BREAKOUT : 5m close breaks the prior 10-candle high/low with volume and a decent body.
+  1. BREAKOUT : SELECTIVE. 5m close breaks the prior 20-candle high/low with a strong body closing near
+                the extreme, 1.8x volume, a clearly trending 15m, aligned 5m EMAs, and not over-extended.
   2. PULLBACK : in a trend, price dips to the 5m EMA20 and a confirming candle turns back
                 (RSI rising, close above the previous high / below the previous low).
   Stop: max(1.2 x ATR, 0.5% of price). Target: 2R. Time stop: 4h.
@@ -48,7 +49,7 @@ MAX_LIQ_LOSS_PCT = float(os.getenv("MAX_LIQ_LOSS_PCT", "0.10"))  # margin at ris
 MAX_OPEN = int(os.getenv("MAX_OPEN", "10"))                    # number of margin slots
 MAX_SAME_SIDE = int(os.getenv("MAX_SAME_SIDE", "6"))        # max open longs (or shorts) at once: crypto moves together
 MAX_RISK_PCT = float(os.getenv("MAX_RISK_PCT", "0.015"))    # max loss per trade at the stop, as % of balance
-DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "0.10"))   # stop new trades after -10% in a UTC day
+DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "0"))      # 0 = no daily loss limit; e.g. 0.10 stops new trades after -10% in a UTC day
 MIN_NOTIONAL = float(os.getenv("MIN_NOTIONAL", "5"))          # default exchange minimum order value (USDT)
 MIN_BUFFER = float(os.getenv("MIN_BUFFER", "1.1"))            # +10% above the minimum so rounding never rejects the order
 # Per-coin minimum order value overrides (Binance: BTC 100, ETH 20). Edit to match YOUR exchange, e.g. "BTC:10,ETH:5".
@@ -64,15 +65,19 @@ for _part in os.getenv("MIN_NOTIONAL_OVERRIDES", "BTC:100,ETH:20").split(","):
         _k, _v = _part.split(":")
         MIN_OVERRIDES[_k.strip().upper()] = float(_v)
 
-VOL_SPIKE = float(os.getenv("VOL_SPIKE", "1.2"))
-BREAKOUT_N = int(os.getenv("BREAKOUT_N", "10"))
+VOL_WINDOW = int(os.getenv("VOL_WINDOW", "10"))              # candles used as the volume baseline for the pullback setup
+BO_N = int(os.getenv("BO_N", "20"))                          # breakout: must clear the prior 20 candles
+BO_BODY = float(os.getenv("BO_BODY", "0.55"))                # breakout: strong candle body
+BO_CLOSE_POS = float(os.getenv("BO_CLOSE_POS", "0.75"))      # breakout: close in the top (long) / bottom (short) quarter of the candle
+BO_VOL = float(os.getenv("BO_VOL", "1.8"))                   # breakout: volume vs prior average
+BO_STRETCH = float(os.getenv("BO_STRETCH", "2.5"))           # breakout: max distance from 5m EMA20 in ATRs (no chasing)
+BO_TREND_GAP = float(os.getenv("BO_TREND_GAP", "0.001"))     # breakout: 15m EMA9/EMA21 must be at least 0.1% apart
+BO_RSI_UP, BO_RSI_DOWN = (55, 78), (22, 45)
 SETUPS = [x.strip() for x in os.getenv("SETUPS", "breakout,pullback").split(",")]
 PB_BODY = float(os.getenv("PB_BODY", "0.3"))                 # pullback confirmation candle body
 PB_VOL = float(os.getenv("PB_VOL", "0.9"))                   # pullback minimum volume ratio
 TREND_TTL = int(os.getenv("TREND_TTL", "300"))               # re-check 15m trend at most every 5 min (saves data)
 TREND_CACHE = {}
-BODY_MIN = float(os.getenv("BODY_MIN", "0.4"))
-MAX_STRETCH = float(os.getenv("MAX_STRETCH", "4"))
 MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "0.005"))      # stop never tighter than 0.5%
 SL_ATR = float(os.getenv("SL_ATR", "1.2"))
 TP_R = float(os.getenv("TP_R", "2.0"))
@@ -358,30 +363,36 @@ def size_position(entry, sl, equity, symbol):
 
 
 # ---------- Signal logic ----------
-def trend_of(m15):
+def trend_info(m15):
+    """Returns (trend, gap): trend is 'up', 'down' or None; gap = EMA9/EMA21 separation as a fraction of price."""
     if len(m15) < 45:
-        return None
+        return None, 0.0
     closes = [c[4] for c in m15]
     e_fast, e_slow = ema_last(closes, 9), ema_last(closes, 21)
+    gap = abs(e_fast - e_slow) / closes[-1]
     if e_fast > e_slow and closes[-1] > e_fast:
-        return "up"
+        return "up", gap
     if e_fast < e_slow and closes[-1] < e_fast:
-        return "down"
-    return None
+        return "down", gap
+    return None, gap
+
+
+def trend_of(m15):
+    return trend_info(m15)[0]
 
 
 def get_trend(symbol):
-    """15m trend, cached for TREND_TTL seconds to save data."""
+    """15m trend and strength, cached for TREND_TTL seconds to save data."""
     hit = TREND_CACHE.get(symbol)
     if hit and time.time() - hit[0] < TREND_TTL:
-        return hit[1]
-    trend = trend_of(get_df(symbol, "15m", limit=60))
-    TREND_CACHE[symbol] = (time.time(), trend)
-    return trend
+        return hit[1], hit[2]
+    trend, gap = trend_info(get_df(symbol, "15m", limit=60))
+    TREND_CACHE[symbol] = (time.time(), trend, gap)
+    return trend, gap
 
 
 def analyze(symbol):
-    trend = get_trend(symbol)
+    trend, gap = get_trend(symbol)
     if not trend:
         return None
     raw5 = get_raw(symbol, "5m", limit=80)
@@ -389,14 +400,18 @@ def analyze(symbol):
     if len(m5) < 40:
         return None
     last, prev = m5[-1], m5[-2]
-    prior = m5[-(BREAKOUT_N + 1):-1]
+    prior = m5[-(VOL_WINDOW + 1):-1]
+    prior_bo = m5[-(BO_N + 1):-1]
     _, o, h, l, c, v = last
     rng = h - l
     avg_vol = sum(x[5] for x in prior) / len(prior)
-    if rng <= 0 or avg_vol <= 0:
+    avg_vol_bo = sum(x[5] for x in prior_bo) / len(prior_bo)
+    if rng <= 0 or avg_vol <= 0 or avg_vol_bo <= 0:
         return None
     body = (c - o) / rng
     vol_ratio = v / avg_vol
+    vol_bo = v / avg_vol_bo
+    close_pos = (c - l) / rng                           # 1 = closed at the high, 0 = at the low
     closes5 = [x[4] for x in m5]
     r_now, r_prev = rsi_last(closes5), rsi_last(closes5[:-1])
     a = atr_last(m5)
@@ -407,12 +422,16 @@ def analyze(symbol):
     stretch = abs(c - ema20s[-1]) / a
 
     side, setup = None, None
-    if "breakout" in SETUPS:
-        if (trend == "up" and c > max(x[2] for x in prior) and body >= BODY_MIN
-                and vol_ratio >= VOL_SPIKE and 52 <= r_now <= 85 and stretch <= MAX_STRETCH):
+    if "breakout" in SETUPS and gap >= BO_TREND_GAP:
+        if (trend == "up" and c > max(x[2] for x in prior_bo) and body >= BO_BODY
+                and close_pos >= BO_CLOSE_POS and vol_bo >= BO_VOL
+                and BO_RSI_UP[0] <= r_now <= BO_RSI_UP[1]
+                and stretch <= BO_STRETCH and ema9 > ema20s[-1]):
             side, setup = "LONG", "breakout"
-        elif (trend == "down" and c < min(x[3] for x in prior) and body <= -BODY_MIN
-                and vol_ratio >= VOL_SPIKE and 15 <= r_now <= 48 and stretch <= MAX_STRETCH):
+        elif (trend == "down" and c < min(x[3] for x in prior_bo) and body <= -BO_BODY
+                and close_pos <= 1 - BO_CLOSE_POS and vol_bo >= BO_VOL
+                and BO_RSI_DOWN[0] <= r_now <= BO_RSI_DOWN[1]
+                and stretch <= BO_STRETCH and ema9 < ema20s[-1]):
             side, setup = "SHORT", "breakout"
     if not side and "pullback" in SETUPS:
         window = range(len(m5) - 6, len(m5) - 1)        # the 5 candles before the last one
@@ -683,7 +702,7 @@ def explain(coin):
         lines.append(f"{ok(not blocked(sym))} Not already open or in cooldown ({COOLDOWN_MIN:g} min)")
         lines.append(f"{ok(open_count() < MAX_OPEN)} Free slot ({open_count()}/{MAX_OPEN} open)")
 
-        trend = trend_of(get_df(sym, "15m", limit=60))
+        trend, gap = trend_info(get_df(sym, "15m", limit=60))
         if not trend:
             lines.append("❌ 15m trend: none (EMA9/EMA21 flat or price on the wrong side). No setup is even considered.")
             return "\n".join(lines)
@@ -694,11 +713,14 @@ def explain(coin):
         raw5 = get_raw(sym, "5m", limit=80)
         m5, forming = raw5[:-1], raw5[-1]
         last, prev = m5[-1], m5[-2]
-        prior = m5[-(BREAKOUT_N + 1):-1]
+        prior = m5[-(VOL_WINDOW + 1):-1]
+        prior_bo = m5[-(BO_N + 1):-1]
         _, o, h, l, c, v = last
         rng = (h - l) or 1e-12
         body = (c - o) / rng
         vol_ratio = v / (sum(x[5] for x in prior) / len(prior))
+        vol_bo = v / (sum(x[5] for x in prior_bo) / len(prior_bo))
+        close_pos = (c - l) / rng
         closes5 = [x[4] for x in m5]
         r_now, r_prev = rsi_last(closes5), rsi_last(closes5[:-1])
         a = atr_last(m5)
@@ -712,22 +734,28 @@ def explain(coin):
         window = range(len(m5) - 6, len(m5) - 1)
         lines.append("<b>Breakout setup</b> (all must pass):")
         if up:
-            hi = max(x[2] for x in prior)
+            hi = max(x[2] for x in prior_bo)
             checks = [
-                (c > hi, f"close {c:.6g} above {BREAKOUT_N}-candle high {hi:.6g}"),
-                (body >= BODY_MIN, f"body {body:.2f} (need ≥ {BODY_MIN})"),
-                (vol_ratio >= VOL_SPIKE, f"volume {vol_ratio:.2f}x (need ≥ {VOL_SPIKE}x)"),
-                (52 <= r_now <= 85, f"RSI {r_now:.0f} (need 52 to 85)"),
-                (stretch <= MAX_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {MAX_STRETCH})"),
+                (gap >= BO_TREND_GAP, f"15m trend strength {gap * 100:.2f}% (need ≥ {BO_TREND_GAP * 100:.2f}%)"),
+                (c > hi, f"close {c:.6g} above {BO_N}-candle high {hi:.6g}"),
+                (body >= BO_BODY, f"body {body:.2f} (need ≥ {BO_BODY})"),
+                (close_pos >= BO_CLOSE_POS, f"close near the high: {close_pos:.2f} (need ≥ {BO_CLOSE_POS})"),
+                (vol_bo >= BO_VOL, f"volume {vol_bo:.2f}x (need ≥ {BO_VOL}x)"),
+                (BO_RSI_UP[0] <= r_now <= BO_RSI_UP[1], f"RSI {r_now:.0f} (need {BO_RSI_UP[0]} to {BO_RSI_UP[1]})"),
+                (stretch <= BO_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {BO_STRETCH})"),
+                (e9 > e20[-1], "5m EMA9 above EMA20"),
             ]
         else:
-            lo = min(x[3] for x in prior)
+            lo = min(x[3] for x in prior_bo)
             checks = [
-                (c < lo, f"close {c:.6g} below {BREAKOUT_N}-candle low {lo:.6g}"),
-                (body <= -BODY_MIN, f"body {body:.2f} (need ≤ -{BODY_MIN})"),
-                (vol_ratio >= VOL_SPIKE, f"volume {vol_ratio:.2f}x (need ≥ {VOL_SPIKE}x)"),
-                (15 <= r_now <= 48, f"RSI {r_now:.0f} (need 15 to 48)"),
-                (stretch <= MAX_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {MAX_STRETCH})"),
+                (gap >= BO_TREND_GAP, f"15m trend strength {gap * 100:.2f}% (need ≥ {BO_TREND_GAP * 100:.2f}%)"),
+                (c < lo, f"close {c:.6g} below {BO_N}-candle low {lo:.6g}"),
+                (body <= -BO_BODY, f"body {body:.2f} (need ≤ -{BO_BODY})"),
+                (close_pos <= 1 - BO_CLOSE_POS, f"close near the low: {close_pos:.2f} (need ≤ {1 - BO_CLOSE_POS:.2f})"),
+                (vol_bo >= BO_VOL, f"volume {vol_bo:.2f}x (need ≥ {BO_VOL}x)"),
+                (BO_RSI_DOWN[0] <= r_now <= BO_RSI_DOWN[1], f"RSI {r_now:.0f} (need {BO_RSI_DOWN[0]} to {BO_RSI_DOWN[1]})"),
+                (stretch <= BO_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {BO_STRETCH})"),
+                (e9 < e20[-1], "5m EMA9 below EMA20"),
             ]
         lines += [f"{ok(p)} {t}" for p, t in checks]
         lines.append("<b>Pullback setup</b> (all must pass):")
@@ -828,7 +856,7 @@ def idle(seconds):
 def scan_once():
     handle_commands()                                      # answer your Telegram commands
     update_open_trades()                                   # settle earlier trades first
-    if today_pnl() <= -DAILY_LOSS_PCT * START_BALANCE:
+    if DAILY_LOSS_PCT > 0 and today_pnl() <= -DAILY_LOSS_PCT * START_BALANCE:
         log.info("Daily loss cap reached: no new trades today")
         maybe_send_summary()
         return
