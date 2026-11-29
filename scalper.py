@@ -2,7 +2,7 @@
 Crypto futures SCALPER -> Telegram alerts + automatic paper trading ($50 account).
 No real orders are ever placed. Not financial advice.
 
-Universe: top 150 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
+Universe: top 300 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
   Stablecoins, gold tokens, wrapped/staked coins, and non-crypto (stock/commodity) contracts are excluded.
 
 Two setups (max hold 4 hours), both need the 15m trend (EMA9 vs EMA21) to agree:
@@ -32,7 +32,7 @@ import requests
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 EXCHANGE = os.getenv("EXCHANGE", "bybit")        # data source: okx, bybit, binanceusdm, bitget...
-TOP_N = int(os.getenv("TOP_N", "150"))            # top N coins by MARKET CAP
+TOP_N = int(os.getenv("TOP_N", "300"))            # top N coins by MARKET CAP
 SCANNED = 0
 LEV_MAP = {}          # coin -> max leverage (filled each scan)
 LEV_LABEL = ""
@@ -84,8 +84,10 @@ TP_R = float(os.getenv("TP_R", "2.0"))
 EXPIRY_HOURS = float(os.getenv("EXPIRY_HOURS", "4"))
 COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "10"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0006"))             # taker fee per side
-SLIPPAGE = float(os.getenv("SLIPPAGE", "0.0002"))             # est. slippage per side
-SIDE_COST = FEE_RATE + SLIPPAGE
+SLIP_TOP = float(os.getenv("SLIP_TOP", "0.0002"))             # est. slippage per side, market-cap rank 1-50
+SLIP_MID = float(os.getenv("SLIP_MID", "0.0004"))             # rank 51-150
+SLIP_SMALL = float(os.getenv("SLIP_SMALL", "0.0008"))         # rank 151+ (thinner books, wider spreads)
+COIN_RANK = {}
 TF_MS = 5 * 60 * 1000
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -223,11 +225,20 @@ def mcap_coins():
     if cached and time.time() - cached["ts"] < 12 * 3600:
         return cached["coins"]
     try:
-        data = requests.get(
-            "https://api.coingecko.com/api/v3/coins/markets",
-            params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": TOP_N, "page": 1},
-            timeout=20,
-        ).json()
+        pages = math.ceil(TOP_N / 250)                      # CoinGecko returns at most 250 coins per page
+        per_page = math.ceil(TOP_N / pages)
+        data = []
+        for page in range(1, pages + 1):
+            part = requests.get(
+                "https://api.coingecko.com/api/v3/coins/markets",
+                params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": per_page, "page": page},
+                timeout=20,
+            ).json()
+            if not isinstance(part, list):                  # e.g. rate-limit message
+                raise ValueError(str(part)[:80])
+            data += part
+            if page < pages:
+                time.sleep(2)
         coins = []
         for c in data:
             sym = c["symbol"].upper()
@@ -245,6 +256,19 @@ def mcap_coins():
     except Exception as e:
         log.warning("CoinGecko failed: %s", e)
     return cached["coins"] if cached else []
+
+
+def side_cost(symbol):
+    """Fee + estimated slippage per side; thinner (lower market-cap) coins get higher slippage."""
+    if not COIN_RANK:
+        try:
+            for i, c in enumerate(mcap_coins(), 1):
+                COIN_RANK[c] = i
+        except Exception:
+            pass
+    rank = COIN_RANK.get(norm_base(symbol.split("/")[0]), 999)
+    slip = SLIP_TOP if rank <= 50 else SLIP_MID if rank <= 150 else SLIP_SMALL
+    return FEE_RATE + slip
 
 
 def norm_base(base):
@@ -297,6 +321,8 @@ def top_symbols():
     if not coins:
         log.warning("No market-cap list available; skipping scan (will retry next run)")
         return []
+    COIN_RANK.clear()
+    COIN_RANK.update({c: i for i, c in enumerate(coins, 1)})
     ex.load_markets()
     by_base = {}
     for sym, m in ex.markets.items():
@@ -506,7 +532,7 @@ def update_open_trades():
             sign = 1 if side == "LONG" else -1
             exit_notional = qty * exit_px
             gross = sign * (exit_px - entry) * qty
-            fees = (notional + exit_notional) * SIDE_COST
+            fees = (notional + exit_notional) * side_cost(sym)
             pnl = gross - fees
             bal_before = balance()
             db.execute(
@@ -542,7 +568,7 @@ def fmt_open(s, pos, bal):
     sign = 1 if s["side"] == "LONG" else -1
     stop_pct = abs(s["entry"] - s["sl"]) / s["entry"] * 100
     reward = pos["risk_usd"] * TP_R
-    fees = pos["notional"] * 2 * SIDE_COST
+    fees = pos["notional"] * 2 * side_cost(s["symbol"])
     liq_px = s["entry"] * (1 - sign * pos["liq_dist"])
     if not pos.get("coin_max"):
         lev_note = " (coin max leverage unverified)"
@@ -649,7 +675,7 @@ def positions_text():
             continue
         sign = 1 if side == "LONG" else -1
         value_now = qty * px
-        pnl = sign * (px - entry) * qty - (notional + value_now) * SIDE_COST   # after est. fees if closed now
+        pnl = sign * (px - entry) * qty - (notional + value_now) * side_cost(sym)   # after est. fees if closed now
         age_min = (time.time() - ts) / 60
         total_pnl += pnl
         total_margin += margin
