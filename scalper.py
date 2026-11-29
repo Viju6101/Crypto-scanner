@@ -387,8 +387,116 @@ def maybe_send_summary(force=False):
         db.commit()
 
 
+# ---------- Telegram commands (/positions, /stats, /history, /help) ----------
+def fmt_duration(minutes):
+    minutes = max(0, int(minutes))
+    h, m = divmod(minutes, 60)
+    return f"{h}h {m}m" if h else f"{m}m"
+
+
+def positions_text():
+    rows = db.execute(
+        "SELECT symbol, side, entry, sl, tp, qty, notional, leverage, margin, ts "
+        "FROM trades WHERE status='open' ORDER BY ts"
+    ).fetchall()
+    bal = balance()
+    if not rows:
+        return f"📭 No open paper positions.\nBalance: ${bal:.2f}"
+    lines = ["📌 <b>Open paper positions</b>"]
+    total_pnl, total_margin, total_value = 0.0, 0.0, 0.0
+    for sym, side, entry, sl, tp, qty, notional, lev, margin, ts in rows:
+        try:
+            px = float(ex.fetch_ticker(sym)["last"])
+        except Exception as e:
+            lines.append(f"\n{sym}: price unavailable ({e})")
+            continue
+        sign = 1 if side == "LONG" else -1
+        value_now = qty * px
+        pnl = sign * (px - entry) * qty - (notional + value_now) * SIDE_COST   # after est. fees if closed now
+        age_min = (time.time() - ts) / 60
+        total_pnl += pnl
+        total_margin += margin
+        total_value += value_now
+        icon = "🟢" if side == "LONG" else "🔴"
+        lines.append(
+            f"\n{icon} <b>{side}</b> {sym} | {lev}x\n"
+            f"Now: <code>{px:.6g}</code> (entry <code>{entry:.6g}</code>)\n"
+            f"Position value: ${value_now:.2f} (opened ${notional:.2f})\n"
+            f"<b>Unrealized: {pnl:+.2f} USDT</b> ({pnl / margin * 100:+.1f}% of margin)\n"
+            f"Stop <code>{sl:.6g}</code> | Target <code>{tp:.6g}</code>\n"
+            f"Open {fmt_duration(age_min)} | time exit in {fmt_duration(EXPIRY_HOURS * 60 - age_min)}"
+        )
+    lines.append(
+        f"\n<b>Total unrealized: {total_pnl:+.2f} USDT</b>\n"
+        f"Positions: ${total_value:.2f} | Margin used: ${total_margin:.2f}\n"
+        f"Balance: ${bal:.2f} | Equity: ${bal + total_pnl:.2f}"
+    )
+    return "\n".join(lines)
+
+
+def history_text(n=8):
+    rows = db.execute(
+        "SELECT symbol, side, status, pnl_usd, notional, leverage, closed_ts FROM trades "
+        "WHERE status IN ('tp','sl','expired') ORDER BY closed_ts DESC LIMIT ?", (n,)
+    ).fetchall()
+    if not rows:
+        return "🧾 No closed trades yet."
+    icons = {"tp": "✅", "sl": "❌", "expired": "⏱"}
+    lines = [f"🧾 <b>Last {len(rows)} closed trades</b>"]
+    for sym, side, status, pnl, notional, lev, cts in rows:
+        lines.append(f"{icons[status]} {side} {sym}: {pnl:+.2f} USDT (${notional:.0f} at {lev}x)")
+    return "\n".join(lines)
+
+
+HELP_TEXT = (
+    "Commands:\n/positions - open paper positions and live P&L\n/stats - performance summary\n"
+    "/history - last closed trades\n/help - this list\n"
+    "<i>Replies arrive when the scanner next runs (every ~5 min, sometimes later).</i>"
+)
+
+
+def handle_commands():
+    """Check Telegram for new commands from YOU and answer them."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    row = db.execute("SELECT v FROM meta WHERE k='tg_offset'").fetchone()
+    offset = int(row[0]) if row else 0
+    try:
+        r = requests.get(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+            params={"offset": offset, "timeout": 0}, timeout=15,
+        ).json()
+    except Exception as e:
+        log.warning("getUpdates failed: %s", e)
+        return
+    if not r.get("ok"):
+        return
+    for u in r.get("result", []):
+        offset = u["update_id"] + 1
+        m = u.get("message") or {}
+        if str(m.get("chat", {}).get("id")) != str(TELEGRAM_CHAT_ID):
+            continue                                   # ignore anyone else
+        if time.time() - m.get("date", 0) > 3600:
+            continue                                   # ignore stale commands
+        text = (m.get("text") or "").strip().lower()
+        if not text.startswith("/"):
+            continue
+        cmd = text.split()[0].split("@")[0]
+        if cmd in ("/positions", "/pos", "/position"):
+            send_telegram(positions_text())
+        elif cmd == "/stats":
+            send_telegram(stats_text())
+        elif cmd == "/history":
+            send_telegram(history_text())
+        else:
+            send_telegram(HELP_TEXT)
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('tg_offset', ?)", (str(offset),))
+    db.commit()
+
+
 # ---------- Main loop ----------
 def scan_once():
+    handle_commands()                                      # answer your Telegram commands
     update_open_trades()                                   # settle earlier trades first
     if today_pnl() <= -DAILY_LOSS_PCT * START_BALANCE:
         log.info("Daily loss cap reached: no new trades today")
