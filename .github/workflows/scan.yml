@@ -12,7 +12,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -23,18 +23,18 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Restore signal history (for cooldowns)
+      - name: Restore paper-trade history
         uses: actions/cache@v4
         with:
-          path: signals.db
-          key: signals-${{ github.run_id }}
-          restore-keys: signals-
+          path: scalp.db
+          key: scalp-${{ github.run_id }}
+          restore-keys: scalp-
 
-      - name: Run scanner
-        run: python scanner.py
+      - name: Run scalper
+        run: python scalper.py
         env:
           ONCE: "1"
           EXCHANGE: okx
-          TOP_N: "300"
+          TOP_N: "100"
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
