@@ -2,17 +2,23 @@
 Crypto futures SCALPER -> Telegram alerts + automatic paper trading ($50 account).
 No real orders are ever placed. Not financial advice.
 
-Strategy: momentum breakout scalp, max hold 4 hours
-  - 15m trend filter: EMA20 vs EMA50 (price on the right side of EMA20)
-  - 5m trigger: close breaks the prior 20-candle high (long) / low (short),
-    strong candle body, volume spike, RSI not exhausted, not over-extended
-  - Stop: max(1.5 x ATR, 0.6% of price). Target: 2R. Time stop: 4h.
+Universe: top 100 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
+  Stablecoins, gold tokens, wrapped/staked coins, and non-crypto (stock/commodity) contracts are excluded.
 
-Sizing for a small account: risk 1% of balance per trade, leverage = just enough
-to hold the position with <= 40% of balance as margin (capped at 10x).
-Max 2 open trades, daily loss cap, estimated fees + slippage included.
+Strategy: AGGRESSIVE momentum breakout scalp, max hold 4 hours
+  - 15m trend filter: EMA9 vs EMA21 (price on the right side of EMA9)
+  - 5m trigger: close breaks the prior 12-candle high (long) / low (short),
+    decent candle body, volume pickup, RSI not exhausted, not over-extended
+  - Stop: max(1.2 x ATR, 0.5% of price). Target: 2R. Time stop: 4h.
+
+Sizing: every trade uses the exchange MINIMUM order value in USDT (never scaled up).
+Leverage starts at 25x (or the coin's own maximum if that is lower) and rises
+automatically only if free margin gets tight (cap 75x or the coin's maximum), as long as
+liquidation stays far beyond the stop and the margin at risk per trade is <= 10% of balance. Up to 80% of balance can be used as margin in total.
+Estimated fees + slippage are included in all P&L.
 """
 import os
+import json
 import math
 import time
 import sqlite3
@@ -26,30 +32,43 @@ import requests
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 EXCHANGE = os.getenv("EXCHANGE", "bybit")        # data source: okx, bybit, binanceusdm, bitget...
-TOP_N = int(os.getenv("TOP_N", "100"))
+TOP_N = int(os.getenv("TOP_N", "100"))            # top N coins by MARKET CAP
+SCANNED = 0
+LEV_MAP = {}          # coin -> max leverage (filled each scan)
+LEV_LABEL = ""
 SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "300"))
 
 START_BALANCE = float(os.getenv("START_BALANCE", "50"))
-RISK_PCT = float(os.getenv("RISK_PCT", "0.01"))               # 1% of balance risked per trade
-MAX_MARGIN_FRAC = float(os.getenv("MAX_MARGIN_FRAC", "0.8"))  # max share of balance used as margin per trade
 MAX_TOTAL_MARGIN = float(os.getenv("MAX_TOTAL_MARGIN", "0.8"))  # max share of balance used as margin across all open trades
-MAX_LEV = int(os.getenv("MAX_LEV", "10"))
-MAX_OPEN = int(os.getenv("MAX_OPEN", "2"))
+MIN_LEV = int(os.getenv("MIN_LEV", "25"))                   # leverage never goes below this
+MAX_LEV = int(os.getenv("MAX_LEV", "75"))                   # automatic upper limit
+MAX_LIQ_LOSS_PCT = float(os.getenv("MAX_LIQ_LOSS_PCT", "0.10"))  # margin at risk per trade <= 10% of balance
+MAX_OPEN = int(os.getenv("MAX_OPEN", "15"))
 DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "0.06"))   # stop new trades after -6% in a UTC day
-MIN_NOTIONAL = float(os.getenv("MIN_NOTIONAL", "5.5"))        # default exchange minimum order value (USDT)
+MIN_NOTIONAL = float(os.getenv("MIN_NOTIONAL", "5"))          # default exchange minimum order value (USDT)
+MIN_BUFFER = float(os.getenv("MIN_BUFFER", "1.1"))            # +10% above the minimum so rounding never rejects the order
 # Per-coin minimum order value overrides (Binance: BTC 100, ETH 20). Edit to match YOUR exchange, e.g. "BTC:10,ETH:5".
+LEV_SOURCE = os.getenv("LEV_SOURCE", "")                     # optional: read coin max leverage from this exchange (bybit, bitget...)
+LEV_OVERRIDES = {}                                           # manual per-coin max leverage, e.g. "PEPE:20,DOGE:50"
+for _part in os.getenv("LEV_OVERRIDES", "").split(","):
+    if ":" in _part:
+        _k, _v = _part.split(":")
+        LEV_OVERRIDES[_k.strip().upper()] = float(_v)
 MIN_OVERRIDES = {}
 for _part in os.getenv("MIN_NOTIONAL_OVERRIDES", "BTC:100,ETH:20").split(","):
     if ":" in _part:
         _k, _v = _part.split(":")
         MIN_OVERRIDES[_k.strip().upper()] = float(_v)
 
-VOL_SPIKE = float(os.getenv("VOL_SPIKE", "1.5"))
-MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "0.006"))      # stop never tighter than 0.6%
-SL_ATR = float(os.getenv("SL_ATR", "1.5"))
+VOL_SPIKE = float(os.getenv("VOL_SPIKE", "1.2"))
+BREAKOUT_N = int(os.getenv("BREAKOUT_N", "12"))
+BODY_MIN = float(os.getenv("BODY_MIN", "0.4"))
+MAX_STRETCH = float(os.getenv("MAX_STRETCH", "4"))
+MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "0.005"))      # stop never tighter than 0.5%
+SL_ATR = float(os.getenv("SL_ATR", "1.2"))
 TP_R = float(os.getenv("TP_R", "2.0"))
 EXPIRY_HOURS = float(os.getenv("EXPIRY_HOURS", "4"))
-COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "60"))
+COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "20"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0006"))             # taker fee per side
 SLIPPAGE = float(os.getenv("SLIPPAGE", "0.0002"))             # est. slippage per side
 SIDE_COST = FEE_RATE + SLIPPAGE
@@ -138,47 +157,133 @@ def get_df(symbol, timeframe, limit=100):
     return get_raw(symbol, timeframe, limit).iloc[:-1].reset_index(drop=True)  # closed candles only
 
 
+EXCLUDE = {  # not crypto assets you want to scalp: stablecoins, gold tokens, wrapped/staked copies
+    "USDT", "USDC", "DAI", "USDE", "FDUSD", "TUSD", "USDD", "PYUSD", "USDS", "USD1", "USDG", "RLUSD",
+    "BUIDL", "USYC", "USDY", "EURC", "PAXG", "XAUT",
+    "WBTC", "WETH", "STETH", "WSTETH", "WEETH", "WBETH", "CBBTC", "CBETH", "RETH", "WEETH", "BSC-USD",
+}
+
+
+def mcap_coins():
+    """Top-N crypto coins by market cap from CoinGecko (cached 12h; stale cache used if the API fails)."""
+    row = db.execute("SELECT v FROM meta WHERE k='mcap'").fetchone()
+    cached = json.loads(row[0]) if row else None
+    if cached and time.time() - cached["ts"] < 12 * 3600:
+        return cached["coins"]
+    try:
+        data = requests.get(
+            "https://api.coingecko.com/api/v3/coins/markets",
+            params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": TOP_N, "page": 1},
+            timeout=20,
+        ).json()
+        coins = []
+        for c in data:
+            sym = c["symbol"].upper()
+            price = c.get("current_price") or 0
+            chg = abs(c.get("price_change_percentage_24h") or 99)
+            if sym in EXCLUDE or (0.985 <= price <= 1.015 and chg < 0.3):   # skip stablecoins
+                continue
+            coins.append(sym)
+        if len(coins) >= 30:
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('mcap', ?)",
+                       (json.dumps({"ts": time.time(), "coins": coins}),))
+            db.commit()
+            return coins
+        log.warning("CoinGecko returned too few coins")
+    except Exception as e:
+        log.warning("CoinGecko failed: %s", e)
+    return cached["coins"] if cached else []
+
+
+def norm_base(base):
+    base = base.upper()
+    for prefix in ("1000000", "1000", "1M"):              # e.g. 1000PEPE -> PEPE
+        if base.startswith(prefix) and len(base) > len(prefix):
+            return base[len(prefix):]
+    return base
+
+
+def _max_lev_of(m):
+    try:
+        v = ((m.get("limits") or {}).get("leverage") or {}).get("max")
+        if not v:
+            info = m.get("info") or {}
+            v = info.get("lever") or info.get("maxLever") or (info.get("leverageFilter") or {}).get("maxLeverage")
+        return float(v) if v else None
+    except Exception:
+        return None
+
+
+def build_lev_map():
+    """Max leverage per coin: LEV_SOURCE exchange first (if set and reachable), then the data exchange."""
+    sources = []
+    if LEV_SOURCE and LEV_SOURCE != EXCHANGE:
+        try:
+            lx = getattr(ccxt, LEV_SOURCE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            lx.load_markets()
+            sources.append((LEV_SOURCE, lx.markets))
+        except Exception as e:
+            log.warning("Leverage source %s unavailable (%s); using %s", LEV_SOURCE, str(e)[:80], EXCHANGE)
+    sources.append((EXCHANGE, ex.markets))
+    lev, used = {}, []
+    for name, markets in sources:
+        n = 0
+        for sym, m in markets.items():
+            if not (m.get("swap") and m.get("linear") and m.get("quote") == "USDT"):
+                continue
+            mx, base = _max_lev_of(m), norm_base(m["base"])
+            if mx and base not in lev:
+                lev[base] = mx
+                n += 1
+        if n:
+            used.append(name)
+    return lev, "+".join(used) if used else "none"
+
+
 def top_symbols():
+    coins = mcap_coins()
+    if not coins:
+        log.warning("No market-cap list available; skipping scan (will retry next run)")
+        return []
     ex.load_markets()
-    tickers = ex.fetch_tickers()
-    rows = []
-    for sym, t in tickers.items():
-        m = ex.markets.get(sym)
-        if not m or not m.get("swap") or not m.get("linear") or m.get("quote") != "USDT":
+    by_base = {}
+    for sym, m in ex.markets.items():
+        if not (m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active", True)):
             continue
-        if not m.get("active", True):
-            continue
-        rows.append((sym, t.get("quoteVolume") or 0))
-    rows.sort(key=lambda x: x[1], reverse=True)
-    return [s for s, _ in rows[:TOP_N]]
+        by_base.setdefault(norm_base(m["base"]), sym)
+    return [by_base[c] for c in coins if c in by_base]    # keeps market-cap order
 
 
 # ---------- Position sizing ----------
 def size_position(entry, sl, equity, symbol):
+    """Fixed MINIMUM position size in USDT; leverage >= MIN_LEV, rising only if free margin is tight."""
     stop_pct = abs(entry - sl) / entry
-    risk_usd = equity * RISK_PCT
-    notional = risk_usd / stop_pct
+    base = norm_base(symbol.split("/")[0])
+    notional = MIN_OVERRIDES.get(base, MIN_NOTIONAL) * MIN_BUFFER
+    coin_max = LEV_OVERRIDES.get(base) or LEV_MAP.get(base)   # None = unknown
+    floor_lev, cap_lev = MIN_LEV, MAX_LEV
+    if coin_max:                                    # coins that can't do 25x use their own maximum
+        floor_lev, cap_lev = min(MIN_LEV, int(coin_max)), min(MAX_LEV, int(coin_max))
     free_margin = equity * MAX_TOTAL_MARGIN - open_margin()
-    margin_cap = min(equity * MAX_MARGIN_FRAC, free_margin)
-    if margin_cap <= 0:
+    if free_margin <= 0:
         return None
-    lev = max(1, math.ceil(notional / margin_cap))
-    if lev > MAX_LEV:                       # cap leverage, shrink the position (risk drops below target)
-        lev = MAX_LEV
-        notional = margin_cap * MAX_LEV
-        risk_usd = notional * stop_pct
-    min_n = MIN_OVERRIDES.get(symbol.split("/")[0].upper(), MIN_NOTIONAL)
-    if notional < min_n:                    # below the exchange's minimum order value: can't be placed
+    lev = max(floor_lev, math.ceil(notional / free_margin))
+    if lev > cap_lev:
         return None
-    liq_dist = 1 / lev - 0.005              # rough liquidation distance
-    if liq_dist < 3 * stop_pct:             # liquidation must be far beyond the stop
+    margin = notional / lev
+    if margin > equity * MAX_LIQ_LOSS_PCT:          # loss if liquidated must stay <= 10% of balance
+        return None
+    liq_dist = 1 / lev - 0.005                      # rough liquidation distance (isolated margin)
+    if liq_dist < 3 * stop_pct:                     # liquidation must be far beyond the stop
         return None
     return {
         "notional": notional,
         "leverage": lev,
-        "margin": notional / lev,
+        "margin": margin,
         "qty": notional / entry,
-        "risk_usd": risk_usd,
+        "risk_usd": notional * stop_pct,
+        "liq_dist": liq_dist,
+        "coin_max": coin_max,
     }
 
 
@@ -187,11 +292,11 @@ def analyze(symbol):
     m15 = get_df(symbol, "15m")
     if len(m15) < 60:
         return None
-    e20, e50 = ema(m15["close"], 20).iloc[-1], ema(m15["close"], 50).iloc[-1]
+    e_fast, e_slow = ema(m15["close"], 9).iloc[-1], ema(m15["close"], 21).iloc[-1]
     c15 = m15["close"].iloc[-1]
-    if e20 > e50 and c15 > e20:
+    if e_fast > e_slow and c15 > e_fast:
         trend = "up"
-    elif e20 < e50 and c15 < e20:
+    elif e_fast < e_slow and c15 < e_fast:
         trend = "down"
     else:
         return None
@@ -202,7 +307,7 @@ def analyze(symbol):
     if len(m5) < 40:
         return None
     last = m5.iloc[-1]
-    prior = m5.iloc[-21:-1]
+    prior = m5.iloc[-(BREAKOUT_N + 1):-1]
     rng = last["high"] - last["low"]
     if rng <= 0:
         return None
@@ -213,11 +318,11 @@ def analyze(symbol):
     stretch = abs(last["close"] - ema(m5["close"], 20).iloc[-1]) / a
 
     side = None
-    if (trend == "up" and last["close"] > prior["high"].max() and body >= 0.5
-            and vol_ratio >= VOL_SPIKE and 55 <= r14 <= 80 and stretch <= 3):
+    if (trend == "up" and last["close"] > prior["high"].max() and body >= BODY_MIN
+            and vol_ratio >= VOL_SPIKE and 52 <= r14 <= 85 and stretch <= MAX_STRETCH):
         side = "LONG"
-    elif (trend == "down" and last["close"] < prior["low"].min() and body <= -0.5
-            and vol_ratio >= VOL_SPIKE and 20 <= r14 <= 45 and stretch <= 3):
+    elif (trend == "down" and last["close"] < prior["low"].min() and body <= -BODY_MIN
+            and vol_ratio >= VOL_SPIKE and 15 <= r14 <= 48 and stretch <= MAX_STRETCH):
         side = "SHORT"
     if not side:
         return None
@@ -318,6 +423,13 @@ def fmt_open(s, pos, bal):
     stop_pct = abs(s["entry"] - s["sl"]) / s["entry"] * 100
     reward = pos["risk_usd"] * TP_R
     fees = pos["notional"] * 2 * SIDE_COST
+    liq_px = s["entry"] * (1 - sign * pos["liq_dist"])
+    if not pos.get("coin_max"):
+        lev_note = " (coin max leverage unverified)"
+    elif pos["coin_max"] < MIN_LEV:
+        lev_note = f" (this coin's max is {pos['coin_max']:g}x)"
+    else:
+        lev_note = ""
     return (
         f"{icon} <b>OPEN {s['side']}</b> {s['symbol']} (paper)\n"
         f"Entry: <code>{s['entry']:.6g}</code>\n"
@@ -325,8 +437,10 @@ def fmt_open(s, pos, bal):
         f"Target: <code>{s['tp']:.6g}</code> ({stop_pct * TP_R:+.2f}%)\n"
         f"\n"
         f"<b>Position: ${pos['notional']:.2f} USDT</b> (qty {pos['qty']:.5g})\n"
-        f"<b>Leverage: {pos['leverage']}x</b> | Margin: ${pos['margin']:.2f}\n"
-        f"Risk: -${pos['risk_usd']:.2f} | Reward: +${reward:.2f} | Est. fees: ${fees:.2f}\n"
+        f"<b>Leverage: {pos['leverage']}x</b> | Margin: ${pos['margin']:.2f}{lev_note}\n"
+        f"Est. liquidation: <code>{liq_px:.6g}</code> ({pos['liq_dist'] * 100:.1f}% away)\n"
+        f"Risk: -${pos['risk_usd']:.3f} | Reward: +${reward:.3f} | Est. fees: ${fees:.3f}\n"
+        f"Margin in use: ${open_margin():.2f} of ${bal * MAX_TOTAL_MARGIN:.2f} cap\n"
         f"Balance: ${bal:.2f} | Max hold: {EXPIRY_HOURS:g}h\n"
         f"Trend 15m: {s['trend']} | RSI: {s['rsi']:.0f} | Vol: {s['vol_ratio']:.1f}x\n"
         f"<i>Use isolated margin and place the stop on the exchange right away.</i>"
@@ -502,8 +616,11 @@ def scan_once():
         log.info("Daily loss cap reached: no new trades today")
         maybe_send_summary()
         return
+    global SCANNED, LEV_MAP, LEV_LABEL
     symbols = top_symbols()
-    log.info("Scanning %d symbols on %s | balance $%.2f", len(symbols), EXCHANGE, balance())
+    SCANNED = len(symbols)
+    LEV_MAP, LEV_LABEL = build_lev_map()
+    log.info("Scanning %d of the top %d coins by market cap on %s | balance $%.2f", len(symbols), TOP_N, EXCHANGE, balance())
     for sym in symbols:
         if open_count() >= MAX_OPEN:
             break
@@ -529,7 +646,7 @@ if __name__ == "__main__":
     if os.getenv("ONCE") == "1":  # single scan then exit (GitHub Actions)
         scan_once()
         if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            send_telegram(f"✅ Manual scan complete on {EXCHANGE}.")
+            send_telegram(f"✅ Manual scan complete on {EXCHANGE}: {SCANNED} of the top {TOP_N} coins by market cap have a USDT perpetual and were scanned. Max-leverage data for {len(LEV_MAP)} coins (source: {LEV_LABEL}).")
             maybe_send_summary(force=True)
         raise SystemExit(0)
     send_telegram(f"✅ Scalper started on {EXCHANGE} (top {TOP_N}, every {SCAN_EVERY_SEC}s)")
