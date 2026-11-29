@@ -41,6 +41,8 @@ START_BALANCE = float(os.getenv("START_BALANCE", "50"))
 MAX_TOTAL_MARGIN = float(os.getenv("MAX_TOTAL_MARGIN", "0.9"))  # max share of balance used as margin across all open trades
 MIN_LEV = int(os.getenv("MIN_LEV", "25"))                   # leverage never goes below this
 MAX_LEV = int(os.getenv("MAX_LEV", "75"))                   # automatic upper limit
+MARGIN_MODE = os.getenv("MARGIN_MODE", "cross").lower()           # "cross" (whole balance backs all trades) or "isolated"
+LAST_SIZING_REASON = ""
 LIQ_BUFFER = float(os.getenv("LIQ_BUFFER", "2"))                  # liquidation must be at least this many times farther than the stop
 MAX_LIQ_LOSS_PCT = float(os.getenv("MAX_LIQ_LOSS_PCT", "0.10"))  # margin at risk per trade <= 10% of balance
 MAX_OPEN = int(os.getenv("MAX_OPEN", "10"))                    # number of margin slots
@@ -126,6 +128,10 @@ def open_count():
 
 def open_margin():
     return db.execute("SELECT COALESCE(SUM(margin),0) FROM trades WHERE status='open'").fetchone()[0]
+
+
+def side_notional(side):
+    return db.execute("SELECT COALESCE(SUM(notional),0) FROM trades WHERE status='open' AND side=?", (side,)).fetchone()[0]
 
 
 def side_count(side):
@@ -297,7 +303,16 @@ def top_symbols():
 
 # ---------- Position sizing ----------
 def size_position(entry, sl, equity, symbol):
-    """One margin slot per trade at >= MIN_LEV leverage; risk per trade capped; exchange minimum respected."""
+    """One margin slot per trade at >= MIN_LEV leverage; risk per trade capped; exchange minimum respected.
+    Sets LAST_SIZING_REASON when it returns None (used by /why)."""
+    global LAST_SIZING_REASON
+
+    def no(reason):
+        global LAST_SIZING_REASON
+        LAST_SIZING_REASON = reason
+        return None
+
+    side = "LONG" if sl < entry else "SHORT"
     stop_pct = abs(entry - sl) / entry
     base = norm_base(symbol.split("/")[0])
     min_n = MIN_OVERRIDES.get(base, MIN_NOTIONAL) * MIN_BUFFER
@@ -308,8 +323,8 @@ def size_position(entry, sl, equity, symbol):
     budget = equity * MAX_TOTAL_MARGIN
     free_margin = budget - open_margin()
     slot = budget / MAX_OPEN
-    if free_margin < slot * 0.5:                    # not enough free margin left for a meaningful trade
-        return None
+    if free_margin < slot * 0.5:
+        return no(f"not enough free margin (${free_margin:.2f} left of ${budget:.2f})")
     slot = min(slot, free_margin)
     risk_cap = equity * MAX_RISK_PCT
     lev = floor_lev
@@ -317,14 +332,20 @@ def size_position(entry, sl, equity, symbol):
     if notional < min_n:                            # too small to place: raise leverage to reach the exchange minimum
         lev = max(floor_lev, math.ceil(min_n / slot))
         notional = min_n
-        if lev > cap_lev or notional * stop_pct > risk_cap:
-            return None
+        if lev > cap_lev:
+            return no(f"{base} needs ${min_n:.0f} minimum order: would need {lev}x but max is {cap_lev}x")
+        if notional * stop_pct > risk_cap:
+            return no(f"{base} minimum order ${min_n:.0f} with a {stop_pct * 100:.2f}% stop risks ${notional * stop_pct:.2f}, above the ${risk_cap:.2f} per-trade cap")
     margin = notional / lev
-    if margin > equity * MAX_LIQ_LOSS_PCT:          # loss if liquidated must stay <= 10% of balance
-        return None
-    liq_dist = 1 / lev - 0.005                      # rough liquidation distance (isolated margin)
+    if MARGIN_MODE == "cross":                      # whole balance backs every trade; judge liquidation at account level
+        worst = side_notional(side) + notional      # all same-direction trades moving against us together
+        liq_dist = equity / worst - 0.005
+    else:
+        if margin > equity * MAX_LIQ_LOSS_PCT:
+            return no(f"margin ${margin:.2f} is above {MAX_LIQ_LOSS_PCT * 100:.0f}% of balance")
+        liq_dist = 1 / lev - 0.005                  # rough liquidation distance (isolated margin)
     if liq_dist < LIQ_BUFFER * stop_pct:            # liquidation must be well beyond the stop
-        return None
+        return no(f"liquidation only {liq_dist * 100:.1f}% away vs a {stop_pct * 100:.2f}% stop")
     return {
         "notional": notional,
         "leverage": lev,
@@ -337,20 +358,24 @@ def size_position(entry, sl, equity, symbol):
 
 
 # ---------- Signal logic ----------
+def trend_of(m15):
+    if len(m15) < 45:
+        return None
+    closes = [c[4] for c in m15]
+    e_fast, e_slow = ema_last(closes, 9), ema_last(closes, 21)
+    if e_fast > e_slow and closes[-1] > e_fast:
+        return "up"
+    if e_fast < e_slow and closes[-1] < e_fast:
+        return "down"
+    return None
+
+
 def get_trend(symbol):
     """15m trend, cached for TREND_TTL seconds to save data."""
     hit = TREND_CACHE.get(symbol)
     if hit and time.time() - hit[0] < TREND_TTL:
         return hit[1]
-    m15 = get_df(symbol, "15m", limit=60)
-    trend = None
-    if len(m15) >= 45:
-        closes = [c[4] for c in m15]
-        e_fast, e_slow = ema_last(closes, 9), ema_last(closes, 21)
-        if e_fast > e_slow and closes[-1] > e_fast:
-            trend = "up"
-        elif e_fast < e_slow and closes[-1] < e_fast:
-            trend = "down"
+    trend = trend_of(get_df(symbol, "15m", limit=60))
     TREND_CACHE[symbol] = (time.time(), trend)
     return trend
 
@@ -514,12 +539,12 @@ def fmt_open(s, pos, bal):
         f"\n"
         f"<b>Position: ${pos['notional']:.2f} USDT</b> (qty {pos['qty']:.5g})\n"
         f"<b>Leverage: {pos['leverage']}x</b> | Margin: ${pos['margin']:.2f}{lev_note}\n"
-        f"Est. liquidation: <code>{liq_px:.6g}</code> ({pos['liq_dist'] * 100:.1f}% away)\n"
+        f"Est. liquidation ({MARGIN_MODE}): <code>{liq_px:.6g}</code> ({pos['liq_dist'] * 100:.1f}% away)\n"
         f"Risk: -${pos['risk_usd']:.2f} ({pos['risk_usd'] / bal * 100:.1f}%) | Reward: +${reward:.2f} | Est. fees: ${fees:.2f}\n"
         f"Margin in use: ${open_margin():.2f} of ${bal * MAX_TOTAL_MARGIN:.2f} cap\n"
         f"Balance: ${bal:.2f} | Max hold: {EXPIRY_HOURS:g}h\n"
         f"Trend 15m: {s['trend']} | RSI: {s['rsi']:.0f} | Vol: {s['vol_ratio']:.1f}x\n"
-        f"<i>Use isolated margin and place the stop on the exchange right away.</i>"
+        f"<i>Set margin mode to {MARGIN_MODE.capitalize()} on the exchange and place the stop right away.</i>"
     )
 
 
@@ -641,9 +666,107 @@ def history_text(n=8):
     return "\n".join(lines)
 
 
+def explain(coin):
+    """/why BTC : shows, check by check, why a coin is (not) producing a trade right now."""
+    coin = norm_base(coin.strip())
+    ok = lambda b: "✅" if b else "❌"
+    lines = [f"🔍 <b>Why no {coin} trade?</b> ({EXCHANGE})"]
+    try:
+        ex.load_markets()
+        coins = mcap_coins()
+        lines.append(f"{ok(coin in coins)} In the top {TOP_N} by market cap list (stablecoins etc. excluded)")
+        sym = next((k for k, m in ex.markets.items() if m.get("swap") and m.get("linear")
+                    and m.get("quote") == "USDT" and m.get("active", True) and norm_base(m["base"]) == coin), None)
+        if not sym:
+            lines.append(f"❌ {EXCHANGE} has no USDT perpetual for {coin}, so it can't be scanned here")
+            return "\n".join(lines)
+        lines.append(f"{ok(not blocked(sym))} Not already open or in cooldown ({COOLDOWN_MIN:g} min)")
+        lines.append(f"{ok(open_count() < MAX_OPEN)} Free slot ({open_count()}/{MAX_OPEN} open)")
+
+        trend = trend_of(get_df(sym, "15m", limit=60))
+        if not trend:
+            lines.append("❌ 15m trend: none (EMA9/EMA21 flat or price on the wrong side). No setup is even considered.")
+            return "\n".join(lines)
+        lines.append(f"✅ 15m trend: {trend}")
+        if side_count("LONG" if trend == "up" else "SHORT") >= MAX_SAME_SIDE:
+            lines.append(f"❌ Already {MAX_SAME_SIDE} trades in this direction")
+
+        raw5 = get_raw(sym, "5m", limit=80)
+        m5, forming = raw5[:-1], raw5[-1]
+        last, prev = m5[-1], m5[-2]
+        prior = m5[-(BREAKOUT_N + 1):-1]
+        _, o, h, l, c, v = last
+        rng = (h - l) or 1e-12
+        body = (c - o) / rng
+        vol_ratio = v / (sum(x[5] for x in prior) / len(prior))
+        closes5 = [x[4] for x in m5]
+        r_now, r_prev = rsi_last(closes5), rsi_last(closes5[:-1])
+        a = atr_last(m5)
+        e20 = ema_series(closes5, 20)
+        e9 = ema_last(closes5, 9)
+        stretch = abs(c - e20[-1]) / a
+        px = float(forming[4])
+        risk_dist = max(SL_ATR * a, px * MIN_STOP_PCT)
+        lines.append(f"ℹ️ 5m ATR {a / c * 100:.2f}% of price, stop would be {risk_dist / px * 100:.2f}%")
+        up = trend == "up"
+        window = range(len(m5) - 6, len(m5) - 1)
+        lines.append("<b>Breakout setup</b> (all must pass):")
+        if up:
+            hi = max(x[2] for x in prior)
+            checks = [
+                (c > hi, f"close {c:.6g} above {BREAKOUT_N}-candle high {hi:.6g}"),
+                (body >= BODY_MIN, f"body {body:.2f} (need ≥ {BODY_MIN})"),
+                (vol_ratio >= VOL_SPIKE, f"volume {vol_ratio:.2f}x (need ≥ {VOL_SPIKE}x)"),
+                (52 <= r_now <= 85, f"RSI {r_now:.0f} (need 52 to 85)"),
+                (stretch <= MAX_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {MAX_STRETCH})"),
+            ]
+        else:
+            lo = min(x[3] for x in prior)
+            checks = [
+                (c < lo, f"close {c:.6g} below {BREAKOUT_N}-candle low {lo:.6g}"),
+                (body <= -BODY_MIN, f"body {body:.2f} (need ≤ -{BODY_MIN})"),
+                (vol_ratio >= VOL_SPIKE, f"volume {vol_ratio:.2f}x (need ≥ {VOL_SPIKE}x)"),
+                (15 <= r_now <= 48, f"RSI {r_now:.0f} (need 15 to 48)"),
+                (stretch <= MAX_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {MAX_STRETCH})"),
+            ]
+        lines += [f"{ok(p)} {t}" for p, t in checks]
+        lines.append("<b>Pullback setup</b> (all must pass):")
+        if up:
+            touched = any(m5[i][3] <= e20[i] for i in window)
+            checks = [
+                (touched, "price dipped to the 5m EMA20 in the last 5 candles"),
+                (c > e9 and c > e20[-1], "close back above EMA9 and EMA20"),
+                (body >= PB_BODY, f"body {body:.2f} (need ≥ {PB_BODY})"),
+                (c > prev[2], "close above the previous candle's high"),
+                (45 <= r_now <= 65 and r_now > r_prev, f"RSI {r_now:.0f} (45 to 65 and rising from {r_prev:.0f})"),
+                (vol_ratio >= PB_VOL, f"volume {vol_ratio:.2f}x (need ≥ {PB_VOL}x)"),
+            ]
+        else:
+            touched = any(m5[i][2] >= e20[i] for i in window)
+            checks = [
+                (touched, "price rose to the 5m EMA20 in the last 5 candles"),
+                (c < e9 and c < e20[-1], "close back below EMA9 and EMA20"),
+                (body <= -PB_BODY, f"body {body:.2f} (need ≤ -{PB_BODY})"),
+                (c < prev[3], "close below the previous candle's low"),
+                (35 <= r_now <= 55 and r_now < r_prev, f"RSI {r_now:.0f} (35 to 55 and falling from {r_prev:.0f})"),
+                (vol_ratio >= PB_VOL, f"volume {vol_ratio:.2f}x (need ≥ {PB_VOL}x)"),
+            ]
+        lines += [f"{ok(p)} {t}" for p, t in checks]
+        sl = px - risk_dist if up else px + risk_dist
+        pos = size_position(px, sl, balance(), sym)
+        if pos:
+            lines.append(f"✅ Sizing: ${pos['notional']:.0f} position at {pos['leverage']}x (margin ${pos['margin']:.2f})")
+        else:
+            lines.append(f"❌ Sizing blocked: {LAST_SIZING_REASON}")
+        lines.append("<i>A trade opens only if one whole setup passes AND sizing is OK.</i>")
+    except Exception as e:
+        lines.append(f"⚠️ Could not finish the check: {str(e)[:100]}")
+    return "\n".join(lines)
+
+
 HELP_TEXT = (
     "Commands:\n/positions - open paper positions and live P&L\n/stats - performance summary\n"
-    "/history - last closed trades\n/help - this list\n"
+    "/history - last closed trades\n/why BTC - why a coin is not trading\n/help - this list\n"
     "<i>Replies take a few seconds when running on Termux, or arrive on the next scheduled run on GitHub.</i>"
 )
 
@@ -681,6 +804,9 @@ def handle_commands():
             send_telegram(stats_text())
         elif cmd == "/history":
             send_telegram(history_text())
+        elif cmd == "/why":
+            parts = text.split()
+            send_telegram(explain(parts[1]) if len(parts) > 1 else "Usage: /why BTC")
         else:
             send_telegram(HELP_TEXT)
     db.execute("INSERT OR REPLACE INTO meta VALUES ('tg_offset', ?)", (str(offset),))
@@ -757,6 +883,10 @@ def check_exchanges():
 
 
 if __name__ == "__main__":
+    if "--why" in sys.argv:
+        i = sys.argv.index("--why")
+        print(explain(sys.argv[i + 1] if len(sys.argv) > i + 1 else "BTC"))
+        raise SystemExit(0)
     if "--check" in sys.argv:
         check_exchanges()
         raise SystemExit(0)
