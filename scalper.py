@@ -2,22 +2,22 @@
 Crypto futures SCALPER -> Telegram alerts + automatic paper trading ($50 account).
 No real orders are ever placed. Not financial advice.
 
-Universe: top 100 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
+Universe: top 150 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
   Stablecoins, gold tokens, wrapped/staked coins, and non-crypto (stock/commodity) contracts are excluded.
 
-Strategy: AGGRESSIVE momentum breakout scalp, max hold 4 hours
-  - 15m trend filter: EMA9 vs EMA21 (price on the right side of EMA9)
-  - 5m trigger: close breaks the prior 12-candle high (long) / low (short),
-    decent candle body, volume pickup, RSI not exhausted, not over-extended
-  - Stop: max(1.2 x ATR, 0.5% of price). Target: 2R. Time stop: 4h.
+Two setups (max hold 4 hours), both need the 15m trend (EMA9 vs EMA21) to agree:
+  1. BREAKOUT : 5m close breaks the prior 10-candle high/low with volume and a decent body.
+  2. PULLBACK : in a trend, price dips to the 5m EMA20 and a confirming candle turns back
+                (RSI rising, close above the previous high / below the previous low).
+  Stop: max(1.2 x ATR, 0.5% of price). Target: 2R. Time stop: 4h.
 
-Sizing: every trade uses the exchange MINIMUM order value in USDT (never scaled up).
-Leverage starts at 25x (or the coin's own maximum if that is lower) and rises
-automatically only if free margin gets tight (cap 75x or the coin's maximum), as long as
-liquidation stays far beyond the stop and the margin at risk per trade is <= 10% of balance. Up to 80% of balance can be used as margin in total.
-Estimated fees + slippage are included in all P&L.
+Sizing: the account is split into slots. Each trade uses one slot of margin at 25x+ leverage
+(the coin's own maximum if lower), so the whole balance (up to MAX_TOTAL_MARGIN) can be at work.
+Per-trade risk is capped (1.5% of balance), at most 6 trades in the same direction, a daily loss
+cap stops new trades, and liquidation must sit far beyond the stop. Fees + slippage are included.
 """
 import os
+import sys
 import json
 import math
 import time
@@ -31,19 +31,22 @@ import requests
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 EXCHANGE = os.getenv("EXCHANGE", "bybit")        # data source: okx, bybit, binanceusdm, bitget...
-TOP_N = int(os.getenv("TOP_N", "100"))            # top N coins by MARKET CAP
+TOP_N = int(os.getenv("TOP_N", "150"))            # top N coins by MARKET CAP
 SCANNED = 0
 LEV_MAP = {}          # coin -> max leverage (filled each scan)
 LEV_LABEL = ""
-SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "300"))
+SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "60"))
 
 START_BALANCE = float(os.getenv("START_BALANCE", "50"))
-MAX_TOTAL_MARGIN = float(os.getenv("MAX_TOTAL_MARGIN", "0.8"))  # max share of balance used as margin across all open trades
+MAX_TOTAL_MARGIN = float(os.getenv("MAX_TOTAL_MARGIN", "0.9"))  # max share of balance used as margin across all open trades
 MIN_LEV = int(os.getenv("MIN_LEV", "25"))                   # leverage never goes below this
 MAX_LEV = int(os.getenv("MAX_LEV", "75"))                   # automatic upper limit
+LIQ_BUFFER = float(os.getenv("LIQ_BUFFER", "2"))                  # liquidation must be at least this many times farther than the stop
 MAX_LIQ_LOSS_PCT = float(os.getenv("MAX_LIQ_LOSS_PCT", "0.10"))  # margin at risk per trade <= 10% of balance
-MAX_OPEN = int(os.getenv("MAX_OPEN", "15"))
-DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "0.06"))   # stop new trades after -6% in a UTC day
+MAX_OPEN = int(os.getenv("MAX_OPEN", "10"))                    # number of margin slots
+MAX_SAME_SIDE = int(os.getenv("MAX_SAME_SIDE", "6"))        # max open longs (or shorts) at once: crypto moves together
+MAX_RISK_PCT = float(os.getenv("MAX_RISK_PCT", "0.015"))    # max loss per trade at the stop, as % of balance
+DAILY_LOSS_PCT = float(os.getenv("DAILY_LOSS_PCT", "0.10"))   # stop new trades after -10% in a UTC day
 MIN_NOTIONAL = float(os.getenv("MIN_NOTIONAL", "5"))          # default exchange minimum order value (USDT)
 MIN_BUFFER = float(os.getenv("MIN_BUFFER", "1.1"))            # +10% above the minimum so rounding never rejects the order
 # Per-coin minimum order value overrides (Binance: BTC 100, ETH 20). Edit to match YOUR exchange, e.g. "BTC:10,ETH:5".
@@ -60,14 +63,19 @@ for _part in os.getenv("MIN_NOTIONAL_OVERRIDES", "BTC:100,ETH:20").split(","):
         MIN_OVERRIDES[_k.strip().upper()] = float(_v)
 
 VOL_SPIKE = float(os.getenv("VOL_SPIKE", "1.2"))
-BREAKOUT_N = int(os.getenv("BREAKOUT_N", "12"))
+BREAKOUT_N = int(os.getenv("BREAKOUT_N", "10"))
+SETUPS = [x.strip() for x in os.getenv("SETUPS", "breakout,pullback").split(",")]
+PB_BODY = float(os.getenv("PB_BODY", "0.3"))                 # pullback confirmation candle body
+PB_VOL = float(os.getenv("PB_VOL", "0.9"))                   # pullback minimum volume ratio
+TREND_TTL = int(os.getenv("TREND_TTL", "300"))               # re-check 15m trend at most every 5 min (saves data)
+TREND_CACHE = {}
 BODY_MIN = float(os.getenv("BODY_MIN", "0.4"))
 MAX_STRETCH = float(os.getenv("MAX_STRETCH", "4"))
 MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "0.005"))      # stop never tighter than 0.5%
 SL_ATR = float(os.getenv("SL_ATR", "1.2"))
 TP_R = float(os.getenv("TP_R", "2.0"))
 EXPIRY_HOURS = float(os.getenv("EXPIRY_HOURS", "4"))
-COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "20"))
+COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "10"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0006"))             # taker fee per side
 SLIPPAGE = float(os.getenv("SLIPPAGE", "0.0002"))             # est. slippage per side
 SIDE_COST = FEE_RATE + SLIPPAGE
@@ -86,12 +94,14 @@ db.execute(
         ts REAL, symbol TEXT, side TEXT,
         entry REAL, sl REAL, tp REAL,
         qty REAL, notional REAL, leverage INTEGER, margin REAL, risk_usd REAL,
-        bar_close_ms REAL,
+        bar_close_ms REAL, setup TEXT,
         status TEXT DEFAULT 'open',
         closed_ts REAL, exit_price REAL, exit_notional REAL,
         gross_usd REAL, fees_usd REAL, pnl_usd REAL)"""
 )
 db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+if "setup" not in {r[1] for r in db.execute("PRAGMA table_info(trades)")}:   # upgrade older databases
+    db.execute("ALTER TABLE trades ADD COLUMN setup TEXT")
 db.commit()
 
 
@@ -118,6 +128,10 @@ def open_margin():
     return db.execute("SELECT COALESCE(SUM(margin),0) FROM trades WHERE status='open'").fetchone()[0]
 
 
+def side_count(side):
+    return db.execute("SELECT COUNT(*) FROM trades WHERE status='open' AND side=?", (side,)).fetchone()[0]
+
+
 def blocked(symbol):
     cutoff = time.time() - COOLDOWN_MIN * 60
     row = db.execute(
@@ -135,6 +149,14 @@ def _ewm_last(values, alpha):
             continue
         prev = x if prev is None else alpha * x + (1 - alpha) * prev
     return prev
+
+
+def ema_series(values, n):
+    a, out, prev = 2 / (n + 1), [], None
+    for x in values:
+        prev = x if prev is None else a * x + (1 - a) * prev
+        out.append(prev)
+    return out
 
 
 def ema_last(values, n):
@@ -275,25 +297,33 @@ def top_symbols():
 
 # ---------- Position sizing ----------
 def size_position(entry, sl, equity, symbol):
-    """Fixed MINIMUM position size in USDT; leverage >= MIN_LEV, rising only if free margin is tight."""
+    """One margin slot per trade at >= MIN_LEV leverage; risk per trade capped; exchange minimum respected."""
     stop_pct = abs(entry - sl) / entry
     base = norm_base(symbol.split("/")[0])
-    notional = MIN_OVERRIDES.get(base, MIN_NOTIONAL) * MIN_BUFFER
+    min_n = MIN_OVERRIDES.get(base, MIN_NOTIONAL) * MIN_BUFFER
     coin_max = LEV_OVERRIDES.get(base) or LEV_MAP.get(base)   # None = unknown
     floor_lev, cap_lev = MIN_LEV, MAX_LEV
     if coin_max:                                    # coins that can't do 25x use their own maximum
         floor_lev, cap_lev = min(MIN_LEV, int(coin_max)), min(MAX_LEV, int(coin_max))
-    free_margin = equity * MAX_TOTAL_MARGIN - open_margin()
-    if free_margin <= 0:
+    budget = equity * MAX_TOTAL_MARGIN
+    free_margin = budget - open_margin()
+    slot = budget / MAX_OPEN
+    if free_margin < slot * 0.5:                    # not enough free margin left for a meaningful trade
         return None
-    lev = max(floor_lev, math.ceil(notional / free_margin))
-    if lev > cap_lev:
-        return None
+    slot = min(slot, free_margin)
+    risk_cap = equity * MAX_RISK_PCT
+    lev = floor_lev
+    notional = min(slot * lev, risk_cap / stop_pct)
+    if notional < min_n:                            # too small to place: raise leverage to reach the exchange minimum
+        lev = max(floor_lev, math.ceil(min_n / slot))
+        notional = min_n
+        if lev > cap_lev or notional * stop_pct > risk_cap:
+            return None
     margin = notional / lev
     if margin > equity * MAX_LIQ_LOSS_PCT:          # loss if liquidated must stay <= 10% of balance
         return None
     liq_dist = 1 / lev - 0.005                      # rough liquidation distance (isolated margin)
-    if liq_dist < 3 * stop_pct:                     # liquidation must be far beyond the stop
+    if liq_dist < LIQ_BUFFER * stop_pct:            # liquidation must be well beyond the stop
         return None
     return {
         "notional": notional,
@@ -307,25 +337,33 @@ def size_position(entry, sl, equity, symbol):
 
 
 # ---------- Signal logic ----------
-def analyze(symbol):
-    m15 = get_df(symbol, "15m")
-    if len(m15) < 60:
-        return None
-    closes15 = [c[4] for c in m15]
-    e_fast, e_slow = ema_last(closes15, 9), ema_last(closes15, 21)
-    c15 = closes15[-1]
-    if e_fast > e_slow and c15 > e_fast:
-        trend = "up"
-    elif e_fast < e_slow and c15 < e_fast:
-        trend = "down"
-    else:
-        return None
+def get_trend(symbol):
+    """15m trend, cached for TREND_TTL seconds to save data."""
+    hit = TREND_CACHE.get(symbol)
+    if hit and time.time() - hit[0] < TREND_TTL:
+        return hit[1]
+    m15 = get_df(symbol, "15m", limit=60)
+    trend = None
+    if len(m15) >= 45:
+        closes = [c[4] for c in m15]
+        e_fast, e_slow = ema_last(closes, 9), ema_last(closes, 21)
+        if e_fast > e_slow and closes[-1] > e_fast:
+            trend = "up"
+        elif e_fast < e_slow and closes[-1] < e_fast:
+            trend = "down"
+    TREND_CACHE[symbol] = (time.time(), trend)
+    return trend
 
-    raw5 = get_raw(symbol, "5m")
+
+def analyze(symbol):
+    trend = get_trend(symbol)
+    if not trend:
+        return None
+    raw5 = get_raw(symbol, "5m", limit=80)
     m5, forming = raw5[:-1], raw5[-1]
     if len(m5) < 40:
         return None
-    last = m5[-1]
+    last, prev = m5[-1], m5[-2]
     prior = m5[-(BREAKOUT_N + 1):-1]
     _, o, h, l, c, v = last
     rng = h - l
@@ -335,19 +373,34 @@ def analyze(symbol):
     body = (c - o) / rng
     vol_ratio = v / avg_vol
     closes5 = [x[4] for x in m5]
-    r14 = rsi_last(closes5)
+    r_now, r_prev = rsi_last(closes5), rsi_last(closes5[:-1])
     a = atr_last(m5)
     if not a or a <= 0:
         return None
-    stretch = abs(c - ema_last(closes5, 20)) / a
+    ema20s = ema_series(closes5, 20)
+    ema9 = ema_last(closes5, 9)
+    stretch = abs(c - ema20s[-1]) / a
 
-    side = None
-    if (trend == "up" and c > max(x[2] for x in prior) and body >= BODY_MIN
-            and vol_ratio >= VOL_SPIKE and 52 <= r14 <= 85 and stretch <= MAX_STRETCH):
-        side = "LONG"
-    elif (trend == "down" and c < min(x[3] for x in prior) and body <= -BODY_MIN
-            and vol_ratio >= VOL_SPIKE and 15 <= r14 <= 48 and stretch <= MAX_STRETCH):
-        side = "SHORT"
+    side, setup = None, None
+    if "breakout" in SETUPS:
+        if (trend == "up" and c > max(x[2] for x in prior) and body >= BODY_MIN
+                and vol_ratio >= VOL_SPIKE and 52 <= r_now <= 85 and stretch <= MAX_STRETCH):
+            side, setup = "LONG", "breakout"
+        elif (trend == "down" and c < min(x[3] for x in prior) and body <= -BODY_MIN
+                and vol_ratio >= VOL_SPIKE and 15 <= r_now <= 48 and stretch <= MAX_STRETCH):
+            side, setup = "SHORT", "breakout"
+    if not side and "pullback" in SETUPS:
+        window = range(len(m5) - 6, len(m5) - 1)        # the 5 candles before the last one
+        if trend == "up":
+            touched = any(m5[i][3] <= ema20s[i] for i in window)
+            if (touched and c > ema9 and c > ema20s[-1] and body >= PB_BODY and c > prev[2]
+                    and 45 <= r_now <= 65 and r_now > r_prev and vol_ratio >= PB_VOL):
+                side, setup = "LONG", "pullback"
+        else:
+            touched = any(m5[i][2] >= ema20s[i] for i in window)
+            if (touched and c < ema9 and c < ema20s[-1] and body <= -PB_BODY and c < prev[3]
+                    and 35 <= r_now <= 55 and r_now < r_prev and vol_ratio >= PB_VOL):
+                side, setup = "SHORT", "pullback"
     if not side:
         return None
 
@@ -357,10 +410,10 @@ def analyze(symbol):
         return None
     sign = 1 if side == "LONG" else -1
     return {
-        "symbol": symbol, "side": side, "entry": px,
+        "symbol": symbol, "side": side, "setup": setup, "entry": px,
         "sl": px - sign * risk_dist,
         "tp": px + sign * TP_R * risk_dist,
-        "rsi": float(r14), "vol_ratio": float(vol_ratio), "trend": trend,
+        "rsi": float(r_now), "vol_ratio": float(vol_ratio), "trend": trend,
         "bar_close_ms": int(forming[0]) + TF_MS,         # judge exits from the next candle on
     }
 
@@ -368,10 +421,10 @@ def analyze(symbol):
 # ---------- Paper trading ----------
 def open_trade(s, pos):
     db.execute(
-        "INSERT INTO trades (ts,symbol,side,entry,sl,tp,qty,notional,leverage,margin,risk_usd,bar_close_ms,status) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+        "INSERT INTO trades (ts,symbol,side,entry,sl,tp,qty,notional,leverage,margin,risk_usd,bar_close_ms,setup,status) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
         (time.time(), s["symbol"], s["side"], s["entry"], s["sl"], s["tp"], pos["qty"],
-         pos["notional"], pos["leverage"], pos["margin"], pos["risk_usd"], s["bar_close_ms"]),
+         pos["notional"], pos["leverage"], pos["margin"], pos["risk_usd"], s["bar_close_ms"], s.get("setup")),
     )
     db.commit()
 
@@ -454,7 +507,7 @@ def fmt_open(s, pos, bal):
     else:
         lev_note = ""
     return (
-        f"{icon} <b>OPEN {s['side']}</b> {s['symbol']} (paper)\n"
+        f"{icon} <b>OPEN {s['side']}</b> {s['symbol']} (paper) [{s.get('setup', '')}]\n"
         f"Entry: <code>{s['entry']:.6g}</code>\n"
         f"Stop: <code>{s['sl']:.6g}</code> ({-stop_pct:.2f}%)\n"
         f"Target: <code>{s['tp']:.6g}</code> ({stop_pct * TP_R:+.2f}%)\n"
@@ -462,7 +515,7 @@ def fmt_open(s, pos, bal):
         f"<b>Position: ${pos['notional']:.2f} USDT</b> (qty {pos['qty']:.5g})\n"
         f"<b>Leverage: {pos['leverage']}x</b> | Margin: ${pos['margin']:.2f}{lev_note}\n"
         f"Est. liquidation: <code>{liq_px:.6g}</code> ({pos['liq_dist'] * 100:.1f}% away)\n"
-        f"Risk: -${pos['risk_usd']:.3f} | Reward: +${reward:.3f} | Est. fees: ${fees:.3f}\n"
+        f"Risk: -${pos['risk_usd']:.2f} ({pos['risk_usd'] / bal * 100:.1f}%) | Reward: +${reward:.2f} | Est. fees: ${fees:.2f}\n"
         f"Margin in use: ${open_margin():.2f} of ${bal * MAX_TOTAL_MARGIN:.2f} cap\n"
         f"Balance: ${bal:.2f} | Max hold: {EXPIRY_HOURS:g}h\n"
         f"Trend 15m: {s['trend']} | RSI: {s['rsi']:.0f} | Vol: {s['vol_ratio']:.1f}x\n"
@@ -488,7 +541,7 @@ def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, m
 
 def stats_text():
     rows = db.execute(
-        "SELECT side, pnl_usd, fees_usd, status FROM trades WHERE status IN ('tp','sl','expired')"
+        "SELECT side, pnl_usd, fees_usd, status, COALESCE(setup,'breakout') FROM trades WHERE status IN ('tp','sl','expired')"
     ).fetchall()
     bal, open_n = balance(), open_count()
     ret = (bal / START_BALANCE - 1) * 100
@@ -510,6 +563,9 @@ def stats_text():
         sub = [r for r in rows if r[0] == side]
         if sub:
             lines.append(f"{side}: {len(sub)} trades, {sum(1 for r in sub if r[1] > 0) / len(sub) * 100:.0f}% win, {sum(r[1] for r in sub):+.2f} net")
+    for setup in sorted({r[4] for r in rows}):
+        sub = [r for r in rows if r[4] == setup]
+        lines.append(f"{setup}: {len(sub)} trades, {sum(1 for r in sub if r[1] > 0) / len(sub) * 100:.0f}% win, {sum(r[1] for r in sub):+.2f} net")
     if n < 100:
         lines.append(f"<i>Only {n} closed trades: too few to judge. Aim for 100+ before risking real money.</i>")
     return "\n".join(lines)
@@ -588,7 +644,7 @@ def history_text(n=8):
 HELP_TEXT = (
     "Commands:\n/positions - open paper positions and live P&L\n/stats - performance summary\n"
     "/history - last closed trades\n/help - this list\n"
-    "<i>Replies arrive when the scanner next runs (every ~5 min, sometimes later).</i>"
+    "<i>Replies take a few seconds when running on Termux, or arrive on the next scheduled run on GitHub.</i>"
 )
 
 
@@ -655,14 +711,18 @@ def scan_once():
     SCANNED = len(symbols)
     LEV_MAP, LEV_LABEL = build_lev_map()
     log.info("Scanning %d of the top %d coins by market cap on %s | balance $%.2f", len(symbols), TOP_N, EXCHANGE, balance())
-    for sym in symbols:
+    for n, sym in enumerate(symbols):
         if open_count() >= MAX_OPEN:
             break
+        if n and n % 25 == 0:
+            handle_commands()                              # stay responsive during long scans
         try:
             if blocked(sym):
                 continue
             s = analyze(sym)
             if not s:
+                continue
+            if side_count(s["side"]) >= MAX_SAME_SIDE:     # avoid piling into one direction
                 continue
             bal = balance()
             pos = size_position(s["entry"], s["sl"], bal, sym)
@@ -670,13 +730,36 @@ def scan_once():
                 continue
             open_trade(s, pos)
             send_telegram(fmt_open(s, pos, bal))
-            log.info("Signal: %s %s", s["side"], sym)
+            log.info("Signal: %s %s [%s]", s["side"], sym, s["setup"])
         except Exception as e:
             log.warning("%s failed: %s", sym, e)
     maybe_send_summary()
 
 
+def check_exchanges():
+    """python scalper.py --check : which exchange works from THIS connection, and how many top coins it covers."""
+    coins = mcap_coins()
+    lines = [f"🔎 Exchange check (top {TOP_N} coins by market cap, {len(coins)} after exclusions)"]
+    for name in ("binanceusdm", "bybit", "bitget", "okx"):
+        try:
+            x = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            x.load_markets()
+            bases = {norm_base(m["base"]) for m in x.markets.values()
+                     if m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active", True)}
+            n = sum(1 for c in coins if c in bases)
+            lev = sum(1 for m in x.markets.values() if m.get("swap") and _max_lev_of(m))
+            lines.append(f"✅ {name}: works, {n} of {len(coins)} coins tradable, leverage data for {lev} contracts")
+        except Exception as e:
+            lines.append(f"❌ {name}: {str(e)[:70]}")
+    text = "\n".join(lines)
+    print(text)
+    send_telegram(text)
+
+
 if __name__ == "__main__":
+    if "--check" in sys.argv:
+        check_exchanges()
+        raise SystemExit(0)
     if os.getenv("ONCE") == "1":  # single scan then exit (GitHub Actions)
         scan_once()
         if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
