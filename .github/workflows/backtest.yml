@@ -1,0 +1,41 @@
+name: backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Days of history"
+        default: "30"
+      coins:
+        description: "Number of coins"
+        default: "80"
+      smoke:
+        description: "Smoke test only (true or false)"
+        default: "false"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run backtest
+        env:
+          EXCHANGE: okx
+          TOP_N: "300"
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ inputs.smoke }}" = "true" ]; then
+            python backtest.py --smoke
+          else
+            python backtest.py --days ${{ inputs.days }} --coins ${{ inputs.coins }}
+          fi
