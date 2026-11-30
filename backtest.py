@@ -1,13 +1,19 @@
 """
-Backtester for the scalper's signal rules (same evaluate() code the live bot uses).
+Backtester + filter lab for the scalper's signal rules (same evaluate() code the live bot uses).
 
 Replays weeks of past 5m candles for the top coins, simulates every signal with the same fees and
-slippage tiers, and compares exit/filter variants. Variants are scored on a TRAIN period (first 60%
-of the time) and a separate TEST period (last 40%): trust only changes that are positive on BOTH.
+slippage tiers, and tests a FIXED list of filter ideas (decided in advance, not mined from the data):
+  higher-timeframe trend (30m, 1h), tighter RSI, higher volume spike, trend quality (efficiency ratio),
+  volatility floor, VWAP side, relative strength vs BTC, and stacks of these.
+Each is tried with a tight stop (0.5% / 2R) and a wide stop (1.5% / 3R), and scored on a TRAIN period
+(first 60% of time) and a separate TEST period (last 40%).
 
-Run on GitHub Actions (free, fast connection):  python backtest.py --days 30 --coins 80
-Smoke test (tiny, checks data download):         python backtest.py --smoke
-Data source: OKX public candles. Results are net R multiples (1R = the distance to the stop).
+Because many ideas are tried, a few will look good by luck. Re-run on an OLDER window with --offset 30
+and only trust what is positive in BOTH windows.
+
+Run on GitHub Actions:  python backtest.py --days 30 --coins 80 [--offset 30]
+Smoke test:             python backtest.py --smoke
+Old exit-variant table: python backtest.py --classic
 """
 import os
 import sys
@@ -58,48 +64,74 @@ def fetch_5m(inst_id, days):
     return [candles[k] for k in sorted(candles)]
 
 
-def agg15(c5):
+def agg(c5, n):
+    """Aggregate 5m candles into n-candle bars (n=3 -> 15m, 6 -> 30m, 12 -> 1h); only complete bars."""
+    span = n * TF
     groups = {}
     for c in c5:
-        groups.setdefault(c[0] // 900000, []).append(c)
+        groups.setdefault(c[0] // span, []).append(c)
     out = []
     for k in sorted(groups):
         g = groups[k]
-        if len(g) == 3:
-            out.append([k * 900000, g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g)])
+        if len(g) == n:
+            out.append([k * span, g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g)])
     return out
 
 
-def trend_series(c5):
-    """List of (close_time_ms, trend) for every 15m candle, using the same trend rule as the live bot."""
-    c15 = agg15(c5)
-    res = []
-    for j in range(len(c15)):
-        trend, gap = S.trend_info(c15[max(0, j - 59): j + 1])
-        res.append((c15[j][0] + 900000, trend, gap))
-    return c15, res
+def trend_series(c5, n=3):
+    """(bars, [(close_time_ms, trend, gap)]) using the same trend rule as the live bot."""
+    bars = agg(c5, n)
+    span = n * TF
+    res = [(bars[j][0] + span,) + S.trend_info(bars[max(0, j - 59): j + 1]) for j in range(len(bars))]
+    return bars, res
 
 
-# ---------- signals ----------
-def gen_signals(sym, c5, btc_times, btc_trends):
-    c15, tr = trend_series(c5)
-    close15 = [t[0] for t in tr]
+# ---------- signals + features ----------
+def _lookup(times, vals, t):
+    k = bisect.bisect_right(times, t) - 1
+    return vals[k] if k >= 0 else None
+
+
+def gen_signals(sym, c5, btc):
+    _, tr15 = trend_series(c5, 3)
+    _, tr30 = trend_series(c5, 6)
+    _, tr60 = trend_series(c5, 12)
+    t15 = [t[0] for t in tr15]
+    t30 = [t[0] for t in tr30]
+    t60 = [t[0] for t in tr60]
     rank = S.COIN_RANK.get(S.norm_base(sym.split("/")[0]), 999)
     sigs, j = [], -1
     for i in range(80, len(c5) - 1):
         t_close = c5[i][0] + TF
-        while j + 1 < len(tr) and close15[j + 1] <= t_close:
+        while j + 1 < len(tr15) and t15[j + 1] <= t_close:
             j += 1
-        if j < 0 or not tr[j][1]:
+        if j < 0 or not tr15[j][1]:
             continue
         entry = c5[i + 1][1]                           # next candle's open = realistic entry
-        sig = S.evaluate(sym, tr[j][1], tr[j][2], c5[i - 78: i + 1], entry, c5[i + 1][0])
+        sig = S.evaluate(sym, tr15[j][1], tr15[j][2], c5[i - 78: i + 1], entry, c5[i + 1][0])
         if not sig:
             continue
-        k = bisect.bisect_right(btc_times, t_close) - 1
+        # ---- extra features for the filter lab ----
+        k30 = bisect.bisect_right(t30, t_close) - 1
+        k60 = bisect.bisect_right(t60, t_close) - 1
+        closes = [c5[x][4] for x in range(i - 35, i + 1)]
+        path = sum(abs(closes[x] - closes[x - 1]) for x in range(1, len(closes)))
+        er = abs(closes[-1] - closes[0]) / path if path > 0 else 0.0
+        w = c5[max(0, i - 287): i + 1]
+        vsum = sum(x[5] for x in w)
+        vwap = sum((x[2] + x[3] + x[4]) / 3 * x[5] for x in w) / vsum if vsum > 0 else entry
+        rs = None
+        if i >= 12:
+            b_now, b_old = btc["close"].get(c5[i][0]), btc["close"].get(c5[i - 12][0])
+            if b_now and b_old:
+                rs = (c5[i][4] / c5[i - 12][4] - 1) - (b_now / b_old - 1)
         sigs.append({
             "sym": sym, "i": i + 1, "ts": c5[i + 1][0], "side": sig["side"], "setup": sig["setup"],
-            "entry": entry, "atr": sig["atr"], "rank": rank, "btc": btc_trends[k] if k >= 0 else None,
+            "entry": entry, "atr": sig["atr"], "rank": rank,
+            "btc": _lookup(btc["times"], btc["trends"], t_close),
+            "t30": tr30[k30][1] if k30 >= 0 else None, "t60": tr60[k60][1] if k60 >= 0 else None,
+            "er": er, "atr_pct": sig["atr"] / entry, "above_vwap": entry > vwap, "rs": rs,
+            "rsi": sig["rsi"], "vol_ratio": sig["vol_ratio"],
         })
     return sigs
 
@@ -141,26 +173,8 @@ def simulate(c5, sg, p):
     return sign * (last - entry) / risk - cost_r, EXPIRY_CANDLES, "time"
 
 
-VARIANTS = [
-    ("base",            dict(tp_r=2, min_stop=0.005)),
-    ("tp3",             dict(tp_r=3, min_stop=0.005)),
-    ("stop1%",          dict(tp_r=2, min_stop=0.010)),
-    ("stop1%+tp3",      dict(tp_r=3, min_stop=0.010)),
-    ("stop1.5%+tp3",    dict(tp_r=3, min_stop=0.015)),
-    ("breakeven@1R",    dict(tp_r=2, min_stop=0.005, be=True)),
-    ("trail@1R tp4",    dict(tp_r=4, min_stop=0.005, trail=True)),
-    ("btc-filter",      dict(tp_r=2, min_stop=0.005, filt=lambda s: (s["side"] == "LONG") == (s["btc"] == "up") and s["btc"] is not None)),
-    ("btc+stop1%+tp3",  dict(tp_r=3, min_stop=0.010, filt=lambda s: (s["side"] == "LONG") == (s["btc"] == "up") and s["btc"] is not None)),
-    ("top50 only",      dict(tp_r=2, min_stop=0.005, filt=lambda s: s["rank"] <= 50)),
-    ("pullback only",   dict(tp_r=2, min_stop=0.005, filt=lambda s: s["setup"] == "pullback")),
-    ("breakout only",   dict(tp_r=2, min_stop=0.005, filt=lambda s: s["setup"] == "breakout")),
-    ("longs only",      dict(tp_r=2, min_stop=0.005, filt=lambda s: s["side"] == "LONG")),
-    ("shorts only",     dict(tp_r=2, min_stop=0.005, filt=lambda s: s["side"] == "SHORT")),
-]
-
-
 def run_variant(data, signals, p):
-    """data: sym -> candles. Returns list of (ts, net_R, reason, hold) with one open trade per coin."""
+    """One open trade per coin. Returns list of (ts, net_R, reason, hold)."""
     out, busy = [], {}
     f = p.get("filt")
     for sg in sorted(signals, key=lambda x: x["ts"]):
@@ -187,49 +201,98 @@ def summarize(rs):
     return dict(n=n, win=len(wins) / n * 100, avg=sum(vals) / n, pf=pf, tot=sum(vals))
 
 
-def report(data, signals, days):
+# ---------- filter lab ----------
+def _dir(s):
+    return "up" if s["side"] == "LONG" else "down"
+
+
+def _tight_rsi(s):
+    r, long_ = s["rsi"], s["side"] == "LONG"
+    if s["setup"] == "pullback":
+        return (48 <= r <= 60) if long_ else (40 <= r <= 52)
+    return (58 <= r <= 72) if long_ else (28 <= r <= 42)
+
+
+F = {
+    "no filter":        lambda s: True,
+    "30m trend":        lambda s: s["t30"] == _dir(s),
+    "1h trend":         lambda s: s["t60"] == _dir(s),
+    "30m + 1h trend":   lambda s: s["t30"] == _dir(s) and s["t60"] == _dir(s),
+    "tight RSI":        _tight_rsi,
+    "volume >= 1.3x":   lambda s: s["vol_ratio"] >= 1.3,
+    "volume >= 1.6x":   lambda s: s["vol_ratio"] >= 1.6,
+    "trend quality":    lambda s: s["er"] >= 0.25,
+    "ATR >= 0.25%":     lambda s: s["atr_pct"] >= 0.0025,
+    "VWAP side":        lambda s: s["above_vwap"] == (s["side"] == "LONG"),
+    "rel. strength":    lambda s: s["rs"] is not None and ((s["rs"] > 0) == (s["side"] == "LONG")),
+}
+F["STACK A (HTF+RSI+vol)"] = lambda s: F["30m + 1h trend"](s) and _tight_rsi(s) and s["vol_ratio"] >= 1.3
+F["STACK B (A+quality+VWAP)"] = lambda s: F["STACK A (HTF+RSI+vol)"](s) and F["trend quality"](s) and F["VWAP side"](s)
+F["STACK C (B+RS+ATR)"] = lambda s: F["STACK B (A+quality+VWAP)"](s) and F["rel. strength"](s) and F["ATR >= 0.25%"](s)
+
+CONFIGS = [("tight 0.5%/2R", dict(tp_r=2, min_stop=0.005)), ("wide 1.5%/3R", dict(tp_r=3, min_stop=0.015))]
+
+
+def report_lab(data, signals, days, offset):
     ts_all = [sg["ts"] for sg in signals]
     cut = min(ts_all) + 0.6 * (max(ts_all) - min(ts_all))
-    lines = [f"Backtest: {len(data)} coins, {days} days, {len(signals)} raw signals (net R after fees + slippage)",
-             "variant           n   win%  avgR   PF | TEST n  avgR",
-             "-" * 52]
-    best = []
-    for name, p in VARIANTS:
-        rs = run_variant(data, signals, p)
-        a, tr, te = summarize(rs), summarize([r for r in rs if r[0] < cut]), summarize([r for r in rs if r[0] >= cut])
-        flag = " ✅" if tr["avg"] > 0 and te["avg"] > 0 and te["n"] >= 30 else ""
-        lines.append(f"{name:<15}{a['n']:>5} {a['win']:>5.0f} {a['avg']:>+6.2f} {min(a['pf'], 9.99):>5.2f} | {te['n']:>5} {te['avg']:>+6.2f}{flag}")
-        if flag:
-            best.append(name)
-    base = run_variant(data, signals, dict(VARIANTS)["base"])
-    if base:
-        sample = base[:2000]
-        exits = {}
-        for r in sample:
-            exits[r[2]] = exits.get(r[2], 0) + 1
-        mix = ", ".join(f"{k} {v / len(sample) * 100:.0f}%" for k, v in sorted(exits.items()))
-        lines.append(f"base exits: {mix} | avg hold {sum(r[3] for r in base) / len(base) * 5:.0f} min")
-        lines.append(f"base trades/day: {len(base) / days:.0f}")
-    lines.append("✅ = positive on BOTH train and test periods with 30+ test trades.")
-    lines.append("Positive avgR needs to beat the cost drag; more variants tried = more chance of luck." )
-    lines.append("Best: " + (", ".join(best) if best else "none positive on both periods"))
+    lines = [f"Filter lab: {len(data)} coins, {days}d (offset {offset}d), {len(signals)} raw signals, net R after costs",
+             "filter                      n   win%  avgR  | TEST n  avgR"]
+    winners = []
+    for cname, cfg in CONFIGS:
+        lines.append(f"--- {cname} ---")
+        for fname, fn in F.items():
+            rs = run_variant(data, signals, dict(cfg, filt=fn))
+            a = summarize(rs)
+            tr = summarize([r for r in rs if r[0] < cut])
+            te = summarize([r for r in rs if r[0] >= cut])
+            ok = tr["avg"] > 0 and te["avg"] >= 0.03 and te["n"] >= 100
+            lines.append(f"{fname:<25}{a['n']:>5} {a['win']:>4.0f} {a['avg']:>+6.2f} | {te['n']:>5} {te['avg']:>+6.2f}{' ✅' if ok else ''}")
+            if ok:
+                winners.append(f"{fname} [{cname}] ({a['n'] / days:.0f}/day)")
+    lines.append("✅ = train avgR > 0 and test avgR >= +0.03 with 100+ test trades.")
+    lines.append(f"{len(CONFIGS) * len(F)} combinations tried: expect a few false positives by luck.")
+    lines.append("Re-run with --offset 30 (older window): trust only what is positive in BOTH.")
+    shown = "; ".join(winners[:10]) + (f"; +{len(winners) - 10} more" if len(winners) > 10 else "")
+    lines.append("Positives: " + (shown if winners else "none"))
     return "\n".join(lines)
 
 
-def load_data(n_coins, days, smoke=False):
+# ---------- old exit-variant table (kept for reference) ----------
+CLASSIC = [
+    ("base", dict(tp_r=2, min_stop=0.005)),
+    ("tp3", dict(tp_r=3, min_stop=0.005)),
+    ("stop1%", dict(tp_r=2, min_stop=0.010)),
+    ("stop1.5%+tp3", dict(tp_r=3, min_stop=0.015)),
+    ("breakeven@1R", dict(tp_r=2, min_stop=0.005, be=True)),
+    ("trail@1R tp4", dict(tp_r=4, min_stop=0.005, trail=True)),
+]
+
+
+def report_classic(data, signals, days, offset):
+    lines = ["variant           n   win%  avgR   PF"]
+    for name, p in CLASSIC:
+        a = summarize(run_variant(data, signals, p))
+        lines.append(f"{name:<15}{a['n']:>5} {a['win']:>5.0f} {a['avg']:>+6.2f} {min(a['pf'], 9.99):>5.2f}")
+    return "\n".join(lines)
+
+
+# ---------- main ----------
+def load_data(n_coins, days, offset):
     syms = S.top_symbols()[:n_coins]
     if "BTC/USDT:USDT" not in syms:
         syms = ["BTC/USDT:USDT"] + syms
-    data = {}
+    data, expected = {}, days * 288
     for k, sym in enumerate(syms, 1):
         inst = S.ex.markets[sym]["id"]
         try:
-            c = fetch_5m(inst, days)
+            c = fetch_5m(inst, days + offset)
         except Exception as e:
             print(f"[{k}/{len(syms)}] {sym}: failed ({e})")
             continue
-        expected = days * 288
-        cov = len(c) / expected * 100
+        if offset:
+            c = c[: len(c) - offset * 288]             # drop the newest `offset` days -> an older window
+        cov = len(c) / (expected + 100) * 100
         print(f"[{k}/{len(syms)}] {sym}: {len(c)} candles ({cov:.0f}% of expected)"
               + (f", {time.strftime('%Y-%m-%d %H:%M', time.gmtime(c[0][0] / 1000))} to {time.strftime('%Y-%m-%d %H:%M', time.gmtime(c[-1][0] / 1000))} UTC" if c else ""), flush=True)
         if cov >= 85:
@@ -241,27 +304,30 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--coins", type=int, default=80)
+    ap.add_argument("--offset", type=int, default=0, help="skip the newest N days (test an older window)")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--classic", action="store_true")
     a = ap.parse_args()
     if a.smoke:
         a.days, a.coins = 3, 3
     t0 = time.time()
-    data = load_data(a.coins, a.days)
+    data = load_data(a.coins, a.days, a.offset)
     if "BTC/USDT:USDT" not in data:
         print("No BTC data, cannot continue")
         sys.exit(1)
-    bc15, btr = trend_series(data["BTC/USDT:USDT"])
-    btc_times, btc_trends = [t[0] for t in btr], [t[1] for t in btr]
+    _, btr = trend_series(data["BTC/USDT:USDT"], 3)
+    btc = {"times": [t[0] for t in btr], "trends": [t[1] for t in btr],
+           "close": {c[0]: c[4] for c in data["BTC/USDT:USDT"]}}
     signals = []
     for sym, c5 in data.items():
-        signals += gen_signals(sym, c5, btc_times, btc_trends)
+        signals += gen_signals(sym, c5, btc)
     print(f"{len(data)} coins loaded, {len(signals)} signals in {time.time() - t0:.0f}s")
     if len(signals) < 20:
         msg = f"Backtest smoke test OK: {len(data)} coins loaded, {len(signals)} signals (too few for results; run the full test)."
         print(msg)
         S.send_telegram(msg)
         return
-    text = report(data, signals, a.days)
+    text = (report_classic if a.classic else report_lab)(data, signals, a.days, a.offset)
     print(text)
     open("backtest_results.txt", "w").write(text)
     S.send_telegram("<pre>" + text + "</pre>")
