@@ -423,6 +423,12 @@ def analyze(symbol):
         return None
     raw5 = get_raw(symbol, "5m", limit=80)
     m5, forming = raw5[:-1], raw5[-1]
+    return evaluate(symbol, trend, gap, m5, float(forming[4]), int(forming[0]))
+
+
+def evaluate(symbol, trend, gap, m5, px, forming_ts):
+    """Pure signal logic (no network): used by the live bot and by backtest.py.
+    m5 = closed 5m candles, px = current price (entry), forming_ts = open time of the current candle."""
     if len(m5) < 40:
         return None
     last, prev = m5[-1], m5[-2]
@@ -474,7 +480,6 @@ def analyze(symbol):
     if not side:
         return None
 
-    px = float(forming[4])                              # current price = realistic entry
     risk_dist = max(SL_ATR * a, px * MIN_STOP_PCT)
     if abs(px - c) > 0.5 * risk_dist:                   # price already ran away: skip stale signal
         return None
@@ -484,7 +489,8 @@ def analyze(symbol):
         "sl": px - sign * risk_dist,
         "tp": px + sign * TP_R * risk_dist,
         "rsi": float(r_now), "vol_ratio": float(vol_ratio), "trend": trend,
-        "bar_close_ms": int(forming[0]) + TF_MS,         # judge exits from the next candle on
+        "bar_close_ms": int(forming_ts) + TF_MS,         # judge exits from the next candle on
+        "atr": float(a), "body": float(body), "signal_close": float(c),
     }
 
 
