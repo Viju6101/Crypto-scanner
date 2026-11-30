@@ -116,7 +116,7 @@ db.commit()
 
 def balance():
     r = db.execute(
-        "SELECT COALESCE(SUM(pnl_usd),0) FROM trades WHERE status IN ('tp','sl','expired')"
+        "SELECT COALESCE(SUM(pnl_usd),0) FROM trades WHERE status IN ('tp','sl','expired','manual')"
     ).fetchone()[0]
     return START_BALANCE + r
 
@@ -124,7 +124,7 @@ def balance():
 def today_pnl():
     day_start = time.time() - (time.time() % 86400)  # UTC midnight
     return db.execute(
-        "SELECT COALESCE(SUM(pnl_usd),0) FROM trades WHERE status IN ('tp','sl','expired') AND closed_ts>=?",
+        "SELECT COALESCE(SUM(pnl_usd),0) FROM trades WHERE status IN ('tp','sl','expired','manual') AND closed_ts>=?",
         (day_start,),
     ).fetchone()[0]
 
@@ -595,7 +595,7 @@ def fmt_open(s, pos, bal):
 
 def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, margin,
               gross, fees, pnl, bal_before, bal_after, held_sec):
-    label = {"tp": "✅ TARGET HIT", "sl": "❌ STOP HIT", "expired": "⏱ TIME EXIT"}[status]
+    label = {"tp": "✅ TARGET HIT", "sl": "❌ STOP HIT", "expired": "⏱ TIME EXIT", "manual": "✋ MANUAL CLOSE"}[status]
     return (
         f"{label} <b>CLOSE {side}</b> {sym} (paper)\n"
         f"Entry: <code>{entry:.6g}</code> → Exit: <code>{exit_px:.6g}</code> ({held_sec / 60:.0f} min)\n"
@@ -611,7 +611,7 @@ def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, m
 
 def stats_text():
     rows = db.execute(
-        "SELECT side, pnl_usd, fees_usd, status, COALESCE(setup,'breakout') FROM trades WHERE status IN ('tp','sl','expired')"
+        "SELECT side, pnl_usd, fees_usd, status, COALESCE(setup,'breakout') FROM trades WHERE status IN ('tp','sl','expired','manual')"
     ).fetchall()
     bal, open_n = balance(), open_count()
     ret = (bal / START_BALANCE - 1) * 100
@@ -692,7 +692,8 @@ def positions_text():
     lines.append(
         f"\n<b>Total unrealized: {total_pnl:+.2f} USDT</b>\n"
         f"Positions: ${total_value:.2f} | Margin used: ${total_margin:.2f}\n"
-        f"Balance: ${bal:.2f} | Equity: ${bal + total_pnl:.2f}"
+        f"Balance: ${bal:.2f} | Equity: ${bal + total_pnl:.2f}\n"
+        f"<i>/close COIN, /closeall, /be COIN, /sl COIN PRICE, /tp COIN PRICE</i>"
     )
     return "\n".join(lines)
 
@@ -700,11 +701,11 @@ def positions_text():
 def history_text(n=8):
     rows = db.execute(
         "SELECT symbol, side, status, pnl_usd, notional, leverage, closed_ts FROM trades "
-        "WHERE status IN ('tp','sl','expired') ORDER BY closed_ts DESC LIMIT ?", (n,)
+        "WHERE status IN ('tp','sl','expired','manual') ORDER BY closed_ts DESC LIMIT ?", (n,)
     ).fetchall()
     if not rows:
         return "🧾 No closed trades yet."
-    icons = {"tp": "✅", "sl": "❌", "expired": "⏱"}
+    icons = {"tp": "✅", "sl": "❌", "expired": "⏱", "manual": "✋"}
     lines = [f"🧾 <b>Last {len(rows)} closed trades</b>"]
     for sym, side, status, pnl, notional, lev, cts in rows:
         lines.append(f"{icons[status]} {side} {sym}: {pnl:+.2f} USDT (${notional:.0f} at {lev}x)")
@@ -818,9 +819,110 @@ def explain(coin):
     return "\n".join(lines)
 
 
+# ---------- Manual control: close early, move stop / target ----------
+def _open_rows(coin=None):
+    rows = db.execute(
+        "SELECT id, symbol, side, entry, sl, tp, qty, notional, leverage, margin, ts "
+        "FROM trades WHERE status='open' ORDER BY ts"
+    ).fetchall()
+    if coin:
+        rows = [r for r in rows if norm_base(r[1].split("/")[0]) == norm_base(coin)]
+    return rows
+
+
+def _last_price(sym):
+    return float(ex.fetch_ticker(sym)["last"])
+
+
+def _close_now(row, px):
+    """Close one paper trade at price px. Returns (detailed message, net pnl)."""
+    tid, sym, side, entry, sl, tp, qty, notional, lev, margin, ts = row
+    sign = 1 if side == "LONG" else -1
+    exit_notional = qty * px
+    gross = sign * (px - entry) * qty
+    fees = (notional + exit_notional) * side_cost(sym)
+    pnl = gross - fees
+    before = balance()
+    db.execute(
+        "UPDATE trades SET status='manual', closed_ts=?, exit_price=?, exit_notional=?, "
+        "gross_usd=?, fees_usd=?, pnl_usd=? WHERE id=?",
+        (time.time(), px, exit_notional, gross, fees, pnl, tid),
+    )
+    db.commit()
+    return fmt_close(sym, side, "manual", entry, px, notional, exit_notional, lev, margin,
+                     gross, fees, pnl, before, balance(), time.time() - ts), pnl
+
+
+def close_command(rows, title):
+    """Close several trades and answer with one compact message."""
+    if not rows:
+        return "No matching open positions."
+    lines, total = [f"✋ <b>{title}</b>"], 0.0
+    for row in rows:
+        try:
+            _, pnl = _close_now(row, _last_price(row[1]))
+            total += pnl
+            lines.append(f"{'🟢' if row[2] == 'LONG' else '🔴'} {row[2]} {row[1]}: {pnl:+.2f} USDT")
+        except Exception as e:
+            lines.append(f"⚠️ {row[1]}: could not close ({str(e)[:60]})")
+    lines.append(f"<b>Net: {total:+.2f} USDT</b> | Balance: ${balance():.2f}")
+    return "\n".join(lines)
+
+
+def close_one(coin):
+    rows = _open_rows(coin)
+    if not rows:
+        names = ", ".join(norm_base(r[1].split("/")[0]) for r in _open_rows()) or "none"
+        return f"No open position for {coin.upper()}. Open now: {names}"
+    try:
+        msg, _ = _close_now(rows[0], _last_price(rows[0][1]))
+        return msg
+    except Exception as e:
+        return f"⚠️ Could not close {coin.upper()}: {str(e)[:80]}"
+
+
+def move_level(coin, which, price):
+    """which = 'sl' or 'tp'. The new level must sit on the correct side of the current price."""
+    rows = _open_rows(coin)
+    if not rows:
+        return f"No open position for {coin.upper()}."
+    tid, sym, side, entry = rows[0][0], rows[0][1], rows[0][2], rows[0][3]
+    try:
+        px = _last_price(sym)
+    except Exception as e:
+        return f"⚠️ Could not get the price: {str(e)[:80]}"
+    long_ = side == "LONG"
+    ok = (price < px) if (which == "sl") == long_ else (price > px)
+    if not ok:
+        want = "below" if (which == "sl") == long_ else "above"
+        return (f"❌ For this {side}, the {'stop' if which == 'sl' else 'target'} must be {want} the current price "
+                f"({px:.6g}). To exit right now, use /close {norm_base(coin)}.")
+    now_ms = int(time.time() * 1000)
+    # only judge candles after this moment against the new level (not earlier history)
+    db.execute(f"UPDATE trades SET {which}=?, bar_close_ms=? WHERE id=?",
+               (price, (now_ms // TF_MS + 1) * TF_MS, tid))
+    db.commit()
+    return (f"✅ {side} {sym}: {'stop' if which == 'sl' else 'target'} moved to <code>{price:.6g}</code> "
+            f"(price now <code>{px:.6g}</code>, entry <code>{entry:.6g}</code>)")
+
+
+def breakeven(coin):
+    rows = _open_rows(coin)
+    if not rows:
+        return f"No open position for {coin.upper()}."
+    sym, side, entry = rows[0][1], rows[0][2], rows[0][3]
+    sign = 1 if side == "LONG" else -1
+    new_sl = entry * (1 + sign * 2 * side_cost(sym))     # entry plus enough to cover estimated fees
+    msg = move_level(coin, "sl", new_sl)
+    return msg if msg.startswith("✅") else msg + "\nPrice isn't far enough in profit for a breakeven stop yet."
+
+
 HELP_TEXT = (
     "Commands:\n/positions - open paper positions and live P&L\n/stats - performance summary\n"
-    "/history - last closed trades\n/why BTC - why a coin is not trading\n/help - this list\n"
+    "/history - last closed trades\n/why BTC - why a coin is not trading\n"
+    "/close BTC - close one position now\n/closeall - close everything\n"
+    "/closewin - close all positions in profit\n/closeloss - close all positions in loss\n"
+    "/be BTC - move stop to breakeven\n/sl BTC 65000 - move stop\n/tp BTC 70000 - move target\n/help - this list\n"
     "<i>Replies take a few seconds when running on Termux, or arrive on the next scheduled run on GitHub.</i>"
 )
 
@@ -858,6 +960,33 @@ def handle_commands():
             send_telegram(stats_text())
         elif cmd == "/history":
             send_telegram(history_text())
+        elif cmd == "/close":
+            parts = text.split()
+            send_telegram(close_one(parts[1]) if len(parts) > 1 else "Usage: /close BTC")
+        elif cmd == "/closeall":
+            send_telegram(close_command(_open_rows(), "Closed all positions"))
+        elif cmd in ("/closewin", "/closeloss"):
+            want_win = cmd == "/closewin"
+            picked = []
+            for r in _open_rows():
+                try:
+                    px = _last_price(r[1])
+                    sign = 1 if r[2] == "LONG" else -1
+                    pnl = sign * (px - r[3]) * r[6] - (r[7] + r[6] * px) * side_cost(r[1])
+                    if (pnl > 0) == want_win:
+                        picked.append(r)
+                except Exception:
+                    pass
+            send_telegram(close_command(picked, "Closed winners" if want_win else "Closed losers"))
+        elif cmd == "/be":
+            parts = text.split()
+            send_telegram(breakeven(parts[1]) if len(parts) > 1 else "Usage: /be BTC")
+        elif cmd in ("/sl", "/tp"):
+            parts = text.split()
+            try:
+                send_telegram(move_level(parts[1], cmd[1:], float(parts[2])))
+            except (IndexError, ValueError):
+                send_telegram(f"Usage: {cmd} BTC 65000")
         elif cmd == "/why":
             parts = text.split()
             send_telegram(explain(parts[1]) if len(parts) > 1 else "Usage: /why BTC")
