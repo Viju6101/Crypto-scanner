@@ -9,6 +9,9 @@ on:
       coins:
         description: "Number of coins"
         default: "80"
+      offset:
+        description: "Skip the newest N days (0 = latest window, 30 = the 30 days before that)"
+        default: "0"
       smoke:
         description: "Smoke test only (true or false)"
         default: "false"
@@ -16,7 +19,7 @@ on:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -37,5 +40,5 @@ jobs:
           if [ "${{ inputs.smoke }}" = "true" ]; then
             python backtest.py --smoke
           else
-            python backtest.py --days ${{ inputs.days }} --coins ${{ inputs.coins }}
+            python backtest.py --days ${{ inputs.days }} --coins ${{ inputs.coins }} --offset ${{ inputs.offset }}
           fi
