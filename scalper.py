@@ -2,8 +2,10 @@
 Crypto futures SCALPER -> Telegram alerts + automatic paper trading ($50 account).
 No real orders are ever placed. Not financial advice.
 
-Universe: top 300 CRYPTO coins by market cap (CoinGecko), traded as USDT perpetuals.
-  Stablecoins, gold tokens, wrapped/staked coins, and non-crypto (stock/commodity) contracts are excluded.
+Universe: top 300 CRYPTO coins by market cap (CoinGecko) as USDT perpetuals, PLUS the exchange's stock perpetuals
+  (e.g. TSLAUSDT on Bitget; list in STOCK_TICKERS, turn off with INCLUDE_STOCKS=0). Stablecoins, gold tokens and
+  wrapped/staked coins are excluded. Crypto trades also need the 30m and 1h trend to agree (tighter control, ~40% fewer
+  trades); stock perps use the original rules. Stats are split by crypto vs stock.
 
 Two setups (max hold 4 hours), both need the 15m trend (EMA9 vs EMA21) to agree:
   1. BREAKOUT : SELECTIVE. 5m close breaks the prior 20-candle high/low with a strong body closing near
@@ -88,6 +90,19 @@ SLIP_TOP = float(os.getenv("SLIP_TOP", "0.0002"))             # est. slippage pe
 SLIP_MID = float(os.getenv("SLIP_MID", "0.0004"))             # rank 51-150
 SLIP_SMALL = float(os.getenv("SLIP_SMALL", "0.0008"))         # rank 151+ (thinner books, wider spreads)
 COIN_RANK = {}
+INCLUDE_STOCKS = os.getenv("INCLUDE_STOCKS", "1") == "1"
+STOCK_TICKERS = set(x.strip().upper() for x in os.getenv("STOCK_TICKERS",
+    "TSLA,NVDA,AAPL,MSFT,AMZN,GOOGL,GOOG,META,NFLX,AMD,INTC,ORCL,CRM,ADBE,AVGO,QCOM,MU,PLTR,COIN,MSTR,HOOD,CRCL,"
+    "GME,AMC,BABA,NIO,PYPL,SHOP,UBER,DIS,MCD,KO,PEP,WMT,COST,NKE,JPM,BAC,GS,XOM,CVX,PFE,JNJ,LLY,BA,SPY,QQQ,IWM,"
+    "SMCI,ARM,TSM,ASML,SNOW,ABNB,RBLX,SOFI,RIVN,LCID,F,GM,T,VZ,CSCO,IBM,TXN,MRVL,PANW,CRWD,NOW,INTU,BKNG,LMT,RTX,GE,CAT,MMM,UNH").split(","))
+SLIP_STOCK = float(os.getenv("SLIP_STOCK", "0.0006"))         # est. slippage per side for stock perps (thinner books)
+MAX_STOCK_OPEN = int(os.getenv("MAX_STOCK_OPEN", "3"))        # max stock perps open at once
+HTF_FILTER = os.getenv("HTF_FILTER", "1") == "1"              # crypto trades need 30m AND 1h trend to agree
+MAX_CRYPTO_PER_HOUR = int(os.getenv("MAX_CRYPTO_PER_HOUR", "0"))   # optional hard cap on new crypto trades per hour (0 = off)
+MAX_STOCK_PER_HOUR = int(os.getenv("MAX_STOCK_PER_HOUR", "0"))     # optional hard cap on new stock trades per hour (0 = off)
+STOCK_SYMBOLS = set()
+HTF_CACHE = {}
+STOCK_COUNT = 0
 TF_MS = 5 * 60 * 1000
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -103,14 +118,17 @@ db.execute(
         ts REAL, symbol TEXT, side TEXT,
         entry REAL, sl REAL, tp REAL,
         qty REAL, notional REAL, leverage INTEGER, margin REAL, risk_usd REAL,
-        bar_close_ms REAL, setup TEXT,
+        bar_close_ms REAL, setup TEXT, asset TEXT DEFAULT 'crypto',
         status TEXT DEFAULT 'open',
         closed_ts REAL, exit_price REAL, exit_notional REAL,
         gross_usd REAL, fees_usd REAL, pnl_usd REAL)"""
 )
 db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
-if "setup" not in {r[1] for r in db.execute("PRAGMA table_info(trades)")}:   # upgrade older databases
+_tcols = {r[1] for r in db.execute("PRAGMA table_info(trades)")}
+if "setup" not in _tcols:                                                     # upgrade older databases
     db.execute("ALTER TABLE trades ADD COLUMN setup TEXT")
+if "asset" not in _tcols:
+    db.execute("ALTER TABLE trades ADD COLUMN asset TEXT DEFAULT 'crypto'")
 db.commit()
 
 
@@ -139,6 +157,14 @@ def open_margin():
 
 def side_notional(side):
     return db.execute("SELECT COALESCE(SUM(notional),0) FROM trades WHERE status='open' AND side=?", (side,)).fetchone()[0]
+
+
+def stock_open():
+    return db.execute("SELECT COUNT(*) FROM trades WHERE status='open' AND asset='stock'").fetchone()[0]
+
+
+def hour_count(asset):
+    return db.execute("SELECT COUNT(*) FROM trades WHERE asset=? AND ts>?", (asset, time.time() - 3600)).fetchone()[0]
 
 
 def side_count(side):
@@ -266,6 +292,8 @@ def side_cost(symbol):
                 COIN_RANK[c] = i
         except Exception:
             pass
+    if symbol in STOCK_SYMBOLS:
+        return FEE_RATE + SLIP_STOCK
     rank = COIN_RANK.get(norm_base(symbol.split("/")[0]), 999)
     slip = SLIP_TOP if rank <= 50 else SLIP_MID if rank <= 150 else SLIP_SMALL
     return FEE_RATE + slip
@@ -316,7 +344,14 @@ def build_lev_map():
     return lev, "+".join(used) if used else "none"
 
 
+def _is_stock_market(m, base, crypto_set):
+    info = m.get("info") or {}
+    flagged = str(info.get("isRwa", "")).lower() in ("yes", "true", "1")      # exchange flag, if it provides one
+    return flagged or (base in STOCK_TICKERS and base not in crypto_set)
+
+
 def top_symbols():
+    """Stock perps first (few), then the top-N crypto coins in market-cap order."""
     coins = mcap_coins()
     if not coins:
         log.warning("No market-cap list available; skipping scan (will retry next run)")
@@ -324,12 +359,37 @@ def top_symbols():
     COIN_RANK.clear()
     COIN_RANK.update({c: i for i, c in enumerate(coins, 1)})
     ex.load_markets()
-    by_base = {}
+    crypto_set = set(coins)
+    by_base, stock_syms = {}, []
     for sym, m in ex.markets.items():
         if not (m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active", True)):
             continue
-        by_base.setdefault(norm_base(m["base"]), sym)
-    return [by_base[c] for c in coins if c in by_base]    # keeps market-cap order
+        base = norm_base(m["base"])
+        if _is_stock_market(m, base, crypto_set):
+            stock_syms.append(sym)
+            continue
+        by_base.setdefault(base, sym)
+    stocks = sorted(set(stock_syms)) if INCLUDE_STOCKS else []
+    STOCK_SYMBOLS.clear()
+    STOCK_SYMBOLS.update(stocks)
+    return stocks + [by_base[c] for c in coins if c in by_base]    # crypto keeps market-cap order
+
+
+def htf_trend(sym):
+    """(30m trend, 1h trend), cached 5 minutes. Only fetched after a signal fires, to save data."""
+    hit = HTF_CACHE.get(sym)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1], hit[2]
+    t30 = trend_info(get_df(sym, "30m", limit=60))[0]
+    t60 = trend_info(get_df(sym, "1h", limit=60))[0]
+    HTF_CACHE[sym] = (time.time(), t30, t60)
+    return t30, t60
+
+
+def htf_ok(sym, side):
+    want = "up" if side == "LONG" else "down"
+    t30, t60 = htf_trend(sym)
+    return t30 == want and t60 == want
 
 
 # ---------- Position sizing ----------
@@ -497,10 +557,10 @@ def evaluate(symbol, trend, gap, m5, px, forming_ts):
 # ---------- Paper trading ----------
 def open_trade(s, pos):
     db.execute(
-        "INSERT INTO trades (ts,symbol,side,entry,sl,tp,qty,notional,leverage,margin,risk_usd,bar_close_ms,setup,status) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
+        "INSERT INTO trades (ts,symbol,side,entry,sl,tp,qty,notional,leverage,margin,risk_usd,bar_close_ms,setup,asset,status) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open')",
         (time.time(), s["symbol"], s["side"], s["entry"], s["sl"], s["tp"], pos["qty"],
-         pos["notional"], pos["leverage"], pos["margin"], pos["risk_usd"], s["bar_close_ms"], s.get("setup")),
+         pos["notional"], pos["leverage"], pos["margin"], pos["risk_usd"], s["bar_close_ms"], s.get("setup"), s.get("asset", "crypto")),
     )
     db.commit()
 
@@ -583,7 +643,7 @@ def fmt_open(s, pos, bal):
     else:
         lev_note = ""
     return (
-        f"{icon} <b>OPEN {s['side']}</b> {s['symbol']} (paper) [{s.get('setup', '')}]\n"
+        f"{icon} <b>OPEN {s['side']}</b> {s['symbol']} (paper) [{s.get('setup', '')}{' | stock' if s.get('asset') == 'stock' else ''}]\n"
         f"Entry: <code>{s['entry']:.6g}</code>\n"
         f"Stop: <code>{s['sl']:.6g}</code> ({-stop_pct:.2f}%)\n"
         f"Target: <code>{s['tp']:.6g}</code> ({stop_pct * TP_R:+.2f}%)\n"
@@ -617,7 +677,7 @@ def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, m
 
 def stats_text():
     rows = db.execute(
-        "SELECT side, pnl_usd, fees_usd, status, COALESCE(setup,'breakout') FROM trades WHERE status IN ('tp','sl','expired','manual')"
+        "SELECT side, pnl_usd, fees_usd, status, COALESCE(setup,'breakout'), COALESCE(asset,'crypto') FROM trades WHERE status IN ('tp','sl','expired','manual')"
     ).fetchall()
     bal, open_n = balance(), open_count()
     ret = (bal / START_BALANCE - 1) * 100
@@ -639,6 +699,9 @@ def stats_text():
         sub = [r for r in rows if r[0] == side]
         if sub:
             lines.append(f"{side}: {len(sub)} trades, {sum(1 for r in sub if r[1] > 0) / len(sub) * 100:.0f}% win, {sum(r[1] for r in sub):+.2f} net")
+    for asset in sorted({r[5] for r in rows}):
+        sub = [r for r in rows if r[5] == asset]
+        lines.append(f"{asset}: {len(sub)} trades, {sum(1 for r in sub if r[1] > 0) / len(sub) * 100:.0f}% win, {sum(r[1] for r in sub):+.2f} net")
     for setup in sorted({r[4] for r in rows}):
         sub = [r for r in rows if r[4] == setup]
         lines.append(f"{setup}: {len(sub)} trades, {sum(1 for r in sub if r[1] > 0) / len(sub) * 100:.0f}% win, {sum(r[1] for r in sub):+.2f} net")
@@ -688,7 +751,7 @@ def positions_text():
         total_value += value_now
         icon = "🟢" if side == "LONG" else "🔴"
         lines.append(
-            f"\n{icon} <b>{side}</b> {sym} | {lev}x\n"
+            f"\n{icon} <b>{side}</b> {sym}{' 📈stock' if sym in STOCK_SYMBOLS else ''} | {lev}x\n"
             f"Now: <code>{px:.6g}</code> (entry <code>{entry:.6g}</code>)\n"
             f"Position value: ${value_now:.2f} (opened ${notional:.2f})\n"
             f"<b>Unrealized: {pnl:+.2f} USDT</b> ({pnl / margin * 100:+.1f}% of margin)\n"
@@ -740,6 +803,12 @@ def explain(coin):
             lines.append("❌ 15m trend: none (EMA9/EMA21 flat or price on the wrong side). No setup is even considered.")
             return "\n".join(lines)
         lines.append(f"✅ 15m trend: {trend}")
+        if not STOCK_SYMBOLS:
+            top_symbols()                                   # fills STOCK_SYMBOLS
+        if HTF_FILTER and sym not in STOCK_SYMBOLS:
+            t30, t60 = htf_trend(sym)
+            lines.append(f"{ok(t30 == trend)} 30m trend: {t30 or 'none'}")
+            lines.append(f"{ok(t60 == trend)} 1h trend: {t60 or 'none'} (crypto trades need both to agree)")
         if side_count("LONG" if trend == "up" else "SHORT") >= MAX_SAME_SIDE:
             lines.append(f"❌ Already {MAX_SAME_SIDE} trades in this direction")
 
@@ -1021,11 +1090,12 @@ def scan_once():
         log.info("Daily loss cap reached: no new trades today")
         maybe_send_summary()
         return
-    global SCANNED, LEV_MAP, LEV_LABEL
+    global SCANNED, STOCK_COUNT, LEV_MAP, LEV_LABEL
     symbols = top_symbols()
-    SCANNED = len(symbols)
+    SCANNED, STOCK_COUNT = len(symbols), len(STOCK_SYMBOLS)
     LEV_MAP, LEV_LABEL = build_lev_map()
-    log.info("Scanning %d of the top %d coins by market cap on %s | balance $%.2f", len(symbols), TOP_N, EXCHANGE, balance())
+    log.info("Scanning %d symbols (%d stock perps + %d of the top %d crypto coins) on %s | balance $%.2f",
+             len(symbols), STOCK_COUNT, len(symbols) - STOCK_COUNT, TOP_N, EXCHANGE, balance())
     for n, sym in enumerate(symbols):
         if open_count() >= MAX_OPEN:
             break
@@ -1034,18 +1104,27 @@ def scan_once():
         try:
             if blocked(sym):
                 continue
+            stock = sym in STOCK_SYMBOLS
+            if stock and stock_open() >= MAX_STOCK_OPEN:
+                continue
             s = analyze(sym)
             if not s:
                 continue
             if side_count(s["side"]) >= MAX_SAME_SIDE:     # avoid piling into one direction
                 continue
+            cap = MAX_STOCK_PER_HOUR if stock else MAX_CRYPTO_PER_HOUR
+            if cap and hour_count("stock" if stock else "crypto") >= cap:
+                continue
+            if not stock and HTF_FILTER and not htf_ok(sym, s["side"]):
+                continue                                   # crypto needs 30m + 1h trend agreement
+            s["asset"] = "stock" if stock else "crypto"
             bal = balance()
             pos = size_position(s["entry"], s["sl"], bal, sym)
             if not pos:
                 continue
             open_trade(s, pos)
             send_telegram(fmt_open(s, pos, bal))
-            log.info("Signal: %s %s [%s]", s["side"], sym, s["setup"])
+            log.info("Signal: %s %s [%s, %s]", s["side"], sym, s["setup"], s["asset"])
         except Exception as e:
             log.warning("%s failed: %s", sym, e)
     maybe_send_summary()
@@ -1062,8 +1141,12 @@ def check_exchanges():
             bases = {norm_base(m["base"]) for m in x.markets.values()
                      if m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active", True)}
             n = sum(1 for c in coins if c in bases)
+            cs = set(coins)
+            stk = sorted({norm_base(m["base"]) for m in x.markets.values()
+                          if m.get("swap") and m.get("linear") and m.get("quote") == "USDT" and m.get("active", True)
+                          and _is_stock_market(m, norm_base(m["base"]), cs)})
             lev = sum(1 for m in x.markets.values() if m.get("swap") and _max_lev_of(m))
-            lines.append(f"✅ {name}: works, {n} of {len(coins)} coins tradable, leverage data for {lev} contracts")
+            lines.append(f"✅ {name}: works, {n} of {len(coins)} coins tradable, {len(stk)} stock perps ({', '.join(stk[:12])}{'...' if len(stk) > 12 else ''}), leverage data for {lev} contracts")
         except Exception as e:
             lines.append(f"❌ {name}: {str(e)[:70]}")
     text = "\n".join(lines)
@@ -1082,7 +1165,7 @@ if __name__ == "__main__":
     if os.getenv("ONCE") == "1":  # single scan then exit (GitHub Actions)
         scan_once()
         if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            send_telegram(f"✅ Manual scan complete on {EXCHANGE}: {SCANNED} of the top {TOP_N} coins by market cap have a USDT perpetual and were scanned. Max-leverage data for {len(LEV_MAP)} coins (source: {LEV_LABEL}).")
+            send_telegram(f"✅ Manual scan complete on {EXCHANGE}: {SCANNED} of the top {TOP_N} coins by market cap have a USDT perpetual and were scanned ({STOCK_COUNT} stock perps included). Max-leverage data for {len(LEV_MAP)} coins (source: {LEV_LABEL}).")
             maybe_send_summary(force=True)
         raise SystemExit(0)
     send_telegram(f"✅ Scalper started on {EXCHANGE} (top {TOP_N}, every {SCAN_EVERY_SEC}s). Send /help for commands.")
