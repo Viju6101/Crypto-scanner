@@ -4,8 +4,8 @@ No real orders are ever placed. Not financial advice.
 
 Universe: top 300 CRYPTO coins by market cap (CoinGecko) as USDT perpetuals, PLUS the exchange's stock perpetuals
   (e.g. TSLAUSDT on Bitget; list in STOCK_TICKERS, turn off with INCLUDE_STOCKS=0). Stablecoins, gold tokens and
-  wrapped/staked coins are excluded. Crypto trades also need the 30m and 1h trend to agree (tighter control, ~40% fewer
-  trades); stock perps use the original rules. Stats are split by crypto vs stock.
+  wrapped/staked coins are excluded. Crypto trades also need 3 of the 5 trends (15m, 30m, 1h, 2h, 4h) to agree with the trade direction (the 15m trend
+  sets the direction, so it always counts); stock perps use the original rules. Stats are split by crypto vs stock.
 
 Two setups (max hold 4 hours), both need the 15m trend (EMA9 vs EMA21) to agree:
   1. BREAKOUT : SELECTIVE. 5m close breaks the prior 20-candle high/low with a strong body closing near
@@ -74,7 +74,11 @@ BO_CLOSE_POS = float(os.getenv("BO_CLOSE_POS", "0.75"))      # breakout: close i
 BO_VOL = float(os.getenv("BO_VOL", "1.8"))                   # breakout: volume vs prior average
 BO_STRETCH = float(os.getenv("BO_STRETCH", "2.5"))           # breakout: max distance from 5m EMA20 in ATRs (no chasing)
 BO_TREND_GAP = float(os.getenv("BO_TREND_GAP", "0.001"))     # breakout: 15m EMA9/EMA21 must be at least 0.1% apart
-BO_RSI_UP, BO_RSI_DOWN = (55, 78), (22, 45)
+RSI_LOOSEN = float(os.getenv("RSI_LOOSEN", "3"))              # widen every RSI band by this many points on each side
+BO_RSI_UP = (55 - RSI_LOOSEN, min(100, 78 + RSI_LOOSEN))
+BO_RSI_DOWN = (max(0, 22 - RSI_LOOSEN), 45 + RSI_LOOSEN)
+PB_RSI_UP = (45 - RSI_LOOSEN, 65 + RSI_LOOSEN)                # pullback longs: RSI in this band and rising
+PB_RSI_DOWN = (35 - RSI_LOOSEN, 55 + RSI_LOOSEN)              # pullback shorts: RSI in this band and falling
 SETUPS = [x.strip() for x in os.getenv("SETUPS", "breakout,pullback").split(",")]
 PB_BODY = float(os.getenv("PB_BODY", "0.3"))                 # pullback confirmation candle body
 PB_VOL = float(os.getenv("PB_VOL", "0.9"))                   # pullback minimum volume ratio
@@ -86,6 +90,8 @@ TP_R = float(os.getenv("TP_R", "2.0"))
 EXPIRY_HOURS = float(os.getenv("EXPIRY_HOURS", "4"))
 COOLDOWN_MIN = float(os.getenv("COOLDOWN_MIN", "10"))
 FEE_RATE = float(os.getenv("FEE_RATE", "0.0006"))             # taker fee per side
+FILL_MODE = os.getenv("FILL_MODE", "taker").lower()           # "taker" = market orders (conservative) or "maker" = limit entries/targets
+MAKER_FEE = float(os.getenv("MAKER_FEE", "0.0002"))           # maker fee per side (Bitget: 0.02%)
 SLIP_TOP = float(os.getenv("SLIP_TOP", "0.0002"))             # est. slippage per side, market-cap rank 1-50
 SLIP_MID = float(os.getenv("SLIP_MID", "0.0004"))             # rank 51-150
 SLIP_SMALL = float(os.getenv("SLIP_SMALL", "0.0008"))         # rank 151+ (thinner books, wider spreads)
@@ -97,7 +103,8 @@ STOCK_TICKERS = set(x.strip().upper() for x in os.getenv("STOCK_TICKERS",
     "SMCI,ARM,TSM,ASML,SNOW,ABNB,RBLX,SOFI,RIVN,LCID,F,GM,T,VZ,CSCO,IBM,TXN,MRVL,PANW,CRWD,NOW,INTU,BKNG,LMT,RTX,GE,CAT,MMM,UNH").split(","))
 SLIP_STOCK = float(os.getenv("SLIP_STOCK", "0.0006"))         # est. slippage per side for stock perps (thinner books)
 MAX_STOCK_OPEN = int(os.getenv("MAX_STOCK_OPEN", "3"))        # max stock perps open at once
-HTF_FILTER = os.getenv("HTF_FILTER", "1") == "1"              # crypto trades need 30m AND 1h trend to agree
+HTF_FILTER = os.getenv("HTF_FILTER", "1") == "1"              # crypto trades need MIN_TF_AGREE of the 5 timeframes to agree
+MIN_TF_AGREE = int(os.getenv("MIN_TF_AGREE", "3"))            # of 15m, 30m, 1h, 2h, 4h (15m always counts)
 MAX_CRYPTO_PER_HOUR = int(os.getenv("MAX_CRYPTO_PER_HOUR", "0"))   # optional hard cap on new crypto trades per hour (0 = off)
 MAX_STOCK_PER_HOUR = int(os.getenv("MAX_STOCK_PER_HOUR", "0"))     # optional hard cap on new stock trades per hour (0 = off)
 STOCK_SYMBOLS = set()
@@ -299,6 +306,20 @@ def side_cost(symbol):
     return FEE_RATE + slip
 
 
+def trade_costs(symbol, notional, exit_notional, status):
+    """(exchange fees, slippage allowance) in USDT for one round trip.
+    taker mode : market orders both ways -> taker fee + slippage on both sides.
+    maker mode : limit entry and limit target -> maker fee, no slippage; stops / time exits / manual closes
+                 are market-type exits -> taker fee + slippage on the exit."""
+    slip_rate = side_cost(symbol) - FEE_RATE
+    if FILL_MODE == "maker":
+        fee = notional * MAKER_FEE
+        if status == "tp":
+            return fee + exit_notional * MAKER_FEE, 0.0
+        return fee + exit_notional * FEE_RATE, exit_notional * slip_rate
+    return (notional + exit_notional) * FEE_RATE, (notional + exit_notional) * slip_rate
+
+
 def norm_base(base):
     base = base.upper()
     for prefix in ("1000000", "1000", "1M"):              # e.g. 1000PEPE -> PEPE
@@ -375,21 +396,41 @@ def top_symbols():
     return stocks + [by_base[c] for c in coins if c in by_base]    # crypto keeps market-cap order
 
 
-def htf_trend(sym):
-    """(30m trend, 1h trend), cached 5 minutes. Only fetched after a signal fires, to save data."""
+def _agg_bars(candles, per, tf_ms):
+    """Combine `per` consecutive candles into one bar (e.g. two 1h candles -> one 2h bar); complete bars only."""
+    span, groups = per * tf_ms, {}
+    for c in candles:
+        groups.setdefault(c[0] // span, []).append(c)
+    out = []
+    for k in sorted(groups):
+        g = groups[k]
+        if len(g) == per:
+            out.append([k * span, g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g)])
+    return out
+
+
+def htf_trends(sym):
+    """Trends for 30m, 1h, 2h, 4h (cached 5 minutes). Fetched only after a signal fires, to save data.
+    The 2h trend is built from 1h candles, so it works on exchanges without a 2h chart."""
     hit = HTF_CACHE.get(sym)
     if hit and time.time() - hit[0] < 300:
-        return hit[1], hit[2]
-    t30 = trend_info(get_df(sym, "30m", limit=60))[0]
-    t60 = trend_info(get_df(sym, "1h", limit=60))[0]
-    HTF_CACHE[sym] = (time.time(), t30, t60)
-    return t30, t60
+        return hit[1]
+    h1 = get_df(sym, "1h", limit=130)
+    t = {
+        "30m": trend_info(get_df(sym, "30m", limit=60))[0],
+        "1h": trend_info(h1[-60:])[0],
+        "2h": trend_info(_agg_bars(h1, 2, 3600000)[-60:])[0],
+        "4h": trend_info(get_df(sym, "4h", limit=60))[0],
+    }
+    HTF_CACHE[sym] = (time.time(), t)
+    return t
 
 
-def htf_ok(sym, side):
+def tf_agree(sym, side, trend15):
+    """(number of the 5 timeframes agreeing with the trade direction, {timeframe: trend})."""
     want = "up" if side == "LONG" else "down"
-    t30, t60 = htf_trend(sym)
-    return t30 == want and t60 == want
+    votes = dict({"15m": trend15}, **htf_trends(sym))
+    return sum(1 for v in votes.values() if v == want), votes
 
 
 # ---------- Position sizing ----------
@@ -530,12 +571,12 @@ def evaluate(symbol, trend, gap, m5, px, forming_ts):
         if trend == "up":
             touched = any(m5[i][3] <= ema20s[i] for i in window)
             if (touched and c > ema9 and c > ema20s[-1] and body >= PB_BODY and c > prev[2]
-                    and 45 <= r_now <= 65 and r_now > r_prev and vol_ratio >= PB_VOL):
+                    and PB_RSI_UP[0] <= r_now <= PB_RSI_UP[1] and r_now > r_prev and vol_ratio >= PB_VOL):
                 side, setup = "LONG", "pullback"
         else:
             touched = any(m5[i][2] >= ema20s[i] for i in window)
             if (touched and c < ema9 and c < ema20s[-1] and body <= -PB_BODY and c < prev[3]
-                    and 35 <= r_now <= 55 and r_now < r_prev and vol_ratio >= PB_VOL):
+                    and PB_RSI_DOWN[0] <= r_now <= PB_RSI_DOWN[1] and r_now < r_prev and vol_ratio >= PB_VOL):
                 side, setup = "SHORT", "pullback"
     if not side:
         return None
@@ -598,7 +639,8 @@ def update_open_trades():
             sign = 1 if side == "LONG" else -1
             exit_notional = qty * exit_px
             gross = sign * (exit_px - entry) * qty
-            fees = (notional + exit_notional) * side_cost(sym)
+            fee_usd, slip_usd = trade_costs(sym, notional, exit_notional, status)
+            fees = fee_usd + slip_usd
             pnl = gross - fees
             bal_before = balance()
             db.execute(
@@ -608,7 +650,7 @@ def update_open_trades():
             )
             db.commit()
             send_telegram(fmt_close(sym, side, status, entry, exit_px, notional, exit_notional,
-                                    lev, margin, gross, fees, pnl, bal_before, balance(), now - ts))
+                                    lev, margin, gross, fees, pnl, bal_before, balance(), now - ts, slip_usd))
             log.info("Paper trade closed: %s %s -> %s %+.2f", side, sym, status, pnl)
         except Exception as e:
             log.warning("update %s failed: %s", sym, e)
@@ -634,7 +676,15 @@ def fmt_open(s, pos, bal):
     sign = 1 if s["side"] == "LONG" else -1
     stop_pct = abs(s["entry"] - s["sl"]) / s["entry"] * 100
     reward = pos["risk_usd"] * TP_R
-    fees = pos["notional"] * 2 * side_cost(s["symbol"])
+    if FILL_MODE == "maker":
+        tp_cost = pos["notional"] * 2 * MAKER_FEE
+        sl_fee, sl_slip = trade_costs(s["symbol"], pos["notional"], pos["notional"], "sl")
+        costs_line = (f"Est. costs: ${tp_cost:.2f} if the target fills (limit exit) | "
+                      f"${sl_fee + sl_slip:.2f} if stopped (taker fee + slippage)")
+    else:
+        fees = pos["notional"] * 2 * side_cost(s["symbol"])
+        fee_part = pos["notional"] * 2 * FEE_RATE          # what the exchange charges (taker, both sides)
+        costs_line = f"Est. costs: ${fee_part:.2f} exchange fees + ${fees - fee_part:.2f} slippage allowance"
     liq_px = s["entry"] * (1 - sign * pos["liq_dist"])
     if not pos.get("coin_max"):
         lev_note = " (coin max leverage unverified)"
@@ -651,16 +701,20 @@ def fmt_open(s, pos, bal):
         f"<b>Position: ${pos['notional']:.2f} USDT</b> (qty {pos['qty']:.5g})\n"
         f"<b>Leverage: {pos['leverage']}x</b> | Margin: ${pos['margin']:.2f}{lev_note}\n"
         f"Est. liquidation ({MARGIN_MODE}): <code>{liq_px:.6g}</code> ({pos['liq_dist'] * 100:.1f}% away)\n"
-        f"Risk: -${pos['risk_usd']:.2f} ({pos['risk_usd'] / bal * 100:.1f}%) | Reward: +${reward:.2f} | Est. fees: ${fees:.2f}\n"
+        f"Risk: -${pos['risk_usd']:.2f} ({pos['risk_usd'] / bal * 100:.1f}%) | Reward: +${reward:.2f} \n"
+        f"{costs_line}\n"
         f"Margin in use: ${open_margin():.2f} of ${bal * MAX_TOTAL_MARGIN:.2f} cap\n"
         f"Balance: ${bal:.2f} | Max hold: {EXPIRY_HOURS:g}h\n"
         f"Trend 15m: {s['trend']} | RSI: {s['rsi']:.0f} | Vol: {s['vol_ratio']:.1f}x\n"
+        + (f"Timeframes: {s['tf']}\n" if s.get("tf") else "") +
         f"<i>Set margin mode to {MARGIN_MODE.capitalize()} on the exchange and place the stop right away.</i>"
     )
 
 
 def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, margin,
-              gross, fees, pnl, bal_before, bal_after, held_sec):
+              gross, fees, pnl, bal_before, bal_after, held_sec, slip=None):
+    if slip is None:
+        slip = fees - (notional + exit_notional) * FEE_RATE
     label = {"tp": "✅ TARGET HIT", "sl": "❌ STOP HIT", "expired": "⏱ TIME EXIT", "manual": "✋ MANUAL CLOSE"}[status]
     return (
         f"{label} <b>CLOSE {side}</b> {sym} (paper)\n"
@@ -669,7 +723,7 @@ def fmt_close(sym, side, status, entry, exit_px, notional, exit_notional, lev, m
         f"<b>Position at open: ${notional:.2f} USDT</b>\n"
         f"<b>Position at close: ${exit_notional:.2f} USDT</b>\n"
         f"Leverage: {lev}x | Margin: ${margin:.2f}\n"
-        f"Gross: {gross:+.2f} | Fees: -{fees:.2f}\n"
+        f"Gross: {gross:+.2f} | Fees: -{fees - slip:.2f} | Slippage est.: -{slip:.2f}\n"
         f"<b>Net P&L: {pnl:+.2f} USDT</b>\n"
         f"Balance: ${bal_before:.2f} → <b>${bal_after:.2f}</b>"
     )
@@ -744,7 +798,7 @@ def positions_text():
             continue
         sign = 1 if side == "LONG" else -1
         value_now = qty * px
-        pnl = sign * (px - entry) * qty - (notional + value_now) * side_cost(sym)   # after est. fees if closed now
+        pnl = sign * (px - entry) * qty - sum(trade_costs(sym, notional, value_now, "manual"))   # after est. costs if closed now
         age_min = (time.time() - ts) / 60
         total_pnl += pnl
         total_margin += margin
@@ -806,9 +860,10 @@ def explain(coin):
         if not STOCK_SYMBOLS:
             top_symbols()                                   # fills STOCK_SYMBOLS
         if HTF_FILTER and sym not in STOCK_SYMBOLS:
-            t30, t60 = htf_trend(sym)
-            lines.append(f"{ok(t30 == trend)} 30m trend: {t30 or 'none'}")
-            lines.append(f"{ok(t60 == trend)} 1h trend: {t60 or 'none'} (crypto trades need both to agree)")
+            n_agree, votes = tf_agree(sym, "LONG" if trend == "up" else "SHORT", trend)
+            lines.append("<b>Timeframe trends</b> (crypto needs " + str(MIN_TF_AGREE) + " of 5 to agree):")
+            lines += [f"{ok(v == trend)} {k}: {v or 'none'}" for k, v in votes.items()]
+            lines.append(f"{ok(n_agree >= MIN_TF_AGREE)} {n_agree} of 5 agree")
         if side_count("LONG" if trend == "up" else "SHORT") >= MAX_SAME_SIDE:
             lines.append(f"❌ Already {MAX_SAME_SIDE} trades in this direction")
 
@@ -843,7 +898,7 @@ def explain(coin):
                 (body >= BO_BODY, f"body {body:.2f} (need ≥ {BO_BODY})"),
                 (close_pos >= BO_CLOSE_POS, f"close near the high: {close_pos:.2f} (need ≥ {BO_CLOSE_POS})"),
                 (vol_bo >= BO_VOL, f"volume {vol_bo:.2f}x (need ≥ {BO_VOL}x)"),
-                (BO_RSI_UP[0] <= r_now <= BO_RSI_UP[1], f"RSI {r_now:.0f} (need {BO_RSI_UP[0]} to {BO_RSI_UP[1]})"),
+                (BO_RSI_UP[0] <= r_now <= BO_RSI_UP[1], f"RSI {r_now:.0f} (need {BO_RSI_UP[0]:g} to {BO_RSI_UP[1]:g})"),
                 (stretch <= BO_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {BO_STRETCH})"),
                 (e9 > e20[-1], "5m EMA9 above EMA20"),
             ]
@@ -855,7 +910,7 @@ def explain(coin):
                 (body <= -BO_BODY, f"body {body:.2f} (need ≤ -{BO_BODY})"),
                 (close_pos <= 1 - BO_CLOSE_POS, f"close near the low: {close_pos:.2f} (need ≤ {1 - BO_CLOSE_POS:.2f})"),
                 (vol_bo >= BO_VOL, f"volume {vol_bo:.2f}x (need ≥ {BO_VOL}x)"),
-                (BO_RSI_DOWN[0] <= r_now <= BO_RSI_DOWN[1], f"RSI {r_now:.0f} (need {BO_RSI_DOWN[0]} to {BO_RSI_DOWN[1]})"),
+                (BO_RSI_DOWN[0] <= r_now <= BO_RSI_DOWN[1], f"RSI {r_now:.0f} (need {BO_RSI_DOWN[0]:g} to {BO_RSI_DOWN[1]:g})"),
                 (stretch <= BO_STRETCH, f"stretch {stretch:.1f} ATR (need ≤ {BO_STRETCH})"),
                 (e9 < e20[-1], "5m EMA9 below EMA20"),
             ]
@@ -868,7 +923,7 @@ def explain(coin):
                 (c > e9 and c > e20[-1], "close back above EMA9 and EMA20"),
                 (body >= PB_BODY, f"body {body:.2f} (need ≥ {PB_BODY})"),
                 (c > prev[2], "close above the previous candle's high"),
-                (45 <= r_now <= 65 and r_now > r_prev, f"RSI {r_now:.0f} (45 to 65 and rising from {r_prev:.0f})"),
+                (PB_RSI_UP[0] <= r_now <= PB_RSI_UP[1] and r_now > r_prev, f"RSI {r_now:.0f} ({PB_RSI_UP[0]:g} to {PB_RSI_UP[1]:g} and rising from {r_prev:.0f})"),
                 (vol_ratio >= PB_VOL, f"volume {vol_ratio:.2f}x (need ≥ {PB_VOL}x)"),
             ]
         else:
@@ -878,7 +933,7 @@ def explain(coin):
                 (c < e9 and c < e20[-1], "close back below EMA9 and EMA20"),
                 (body <= -PB_BODY, f"body {body:.2f} (need ≤ -{PB_BODY})"),
                 (c < prev[3], "close below the previous candle's low"),
-                (35 <= r_now <= 55 and r_now < r_prev, f"RSI {r_now:.0f} (35 to 55 and falling from {r_prev:.0f})"),
+                (PB_RSI_DOWN[0] <= r_now <= PB_RSI_DOWN[1] and r_now < r_prev, f"RSI {r_now:.0f} ({PB_RSI_DOWN[0]:g} to {PB_RSI_DOWN[1]:g} and falling from {r_prev:.0f})"),
                 (vol_ratio >= PB_VOL, f"volume {vol_ratio:.2f}x (need ≥ {PB_VOL}x)"),
             ]
         lines += [f"{ok(p)} {t}" for p, t in checks]
@@ -915,7 +970,8 @@ def _close_now(row, px):
     sign = 1 if side == "LONG" else -1
     exit_notional = qty * px
     gross = sign * (px - entry) * qty
-    fees = (notional + exit_notional) * side_cost(sym)
+    fee_usd, slip_usd = trade_costs(sym, notional, exit_notional, "manual")
+    fees = fee_usd + slip_usd
     pnl = gross - fees
     before = balance()
     db.execute(
@@ -925,7 +981,7 @@ def _close_now(row, px):
     )
     db.commit()
     return fmt_close(sym, side, "manual", entry, px, notional, exit_notional, lev, margin,
-                     gross, fees, pnl, before, balance(), time.time() - ts), pnl
+                     gross, fees, pnl, before, balance(), time.time() - ts, slip_usd), pnl
 
 
 def close_command(rows, title):
@@ -1047,7 +1103,7 @@ def handle_commands():
                 try:
                     px = _last_price(r[1])
                     sign = 1 if r[2] == "LONG" else -1
-                    pnl = sign * (px - r[3]) * r[6] - (r[7] + r[6] * px) * side_cost(r[1])
+                    pnl = sign * (px - r[3]) * r[6] - sum(trade_costs(r[1], r[7], r[6] * px, "manual"))
                     if (pnl > 0) == want_win:
                         picked.append(r)
                 except Exception:
@@ -1115,8 +1171,11 @@ def scan_once():
             cap = MAX_STOCK_PER_HOUR if stock else MAX_CRYPTO_PER_HOUR
             if cap and hour_count("stock" if stock else "crypto") >= cap:
                 continue
-            if not stock and HTF_FILTER and not htf_ok(sym, s["side"]):
-                continue                                   # crypto needs 30m + 1h trend agreement
+            if not stock and HTF_FILTER:
+                n_agree, votes = tf_agree(sym, s["side"], s["trend"])
+                if n_agree < MIN_TF_AGREE:
+                    continue                               # crypto needs MIN_TF_AGREE of the 5 timeframes
+                s["tf"] = " ".join(f"{k}{'✓' if v == s['trend'] else '✗'}" for k, v in votes.items()) + f" ({n_agree}/5)"
             s["asset"] = "stock" if stock else "crypto"
             bal = balance()
             pos = size_position(s["entry"], s["sl"], bal, sym)
