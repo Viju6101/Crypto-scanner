@@ -118,7 +118,7 @@ log = logging.getLogger("scalper")
 ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
 
 # ---------- Database ----------
-db = sqlite3.connect("scalp.db")
+db = sqlite3.connect(os.getenv("DB_PATH", "scalp.db"))
 db.execute(
     """CREATE TABLE IF NOT EXISTS trades (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
