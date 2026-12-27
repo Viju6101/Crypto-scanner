@@ -104,7 +104,7 @@ STOCK_TICKERS = set(x.strip().upper() for x in os.getenv("STOCK_TICKERS",
 SLIP_STOCK = float(os.getenv("SLIP_STOCK", "0.0006"))         # est. slippage per side for stock perps (thinner books)
 MAX_STOCK_OPEN = int(os.getenv("MAX_STOCK_OPEN", "3"))        # max stock perps open at once
 HTF_FILTER = os.getenv("HTF_FILTER", "1") == "1"              # crypto trades need MIN_TF_AGREE of the 5 timeframes to agree
-MIN_TF_AGREE = int(os.getenv("MIN_TF_AGREE", "3"))            # of 15m, 30m, 1h, 2h, 4h (15m always counts)
+MIN_TF_AGREE = int(os.getenv("MIN_TF_AGREE", "5"))            # of 15m, 30m, 1h, 2h, 4h (15m always counts; 5 = all must agree)
 MAX_CRYPTO_PER_HOUR = int(os.getenv("MAX_CRYPTO_PER_HOUR", "0"))   # optional hard cap on new crypto trades per hour (0 = off)
 MAX_STOCK_PER_HOUR = int(os.getenv("MAX_STOCK_PER_HOUR", "0"))     # optional hard cap on new stock trades per hour (0 = off)
 STOCK_SYMBOLS = set()
