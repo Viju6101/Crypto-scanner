@@ -1085,6 +1085,8 @@ def handle_commands():
         if not text.startswith("/"):
             continue
         cmd = text.split()[0].split("@")[0]
+        if cmd in ("/ppositions", "/ppos", "/pstats", "/phistory", "/pcloseall", "/phelp"):
+            continue                                    # reserved for the Polymarket bot sharing this chat
         if cmd in ("/positions", "/pos", "/position"):
             send_telegram(positions_text())
         elif cmd == "/stats":
