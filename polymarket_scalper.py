@@ -157,11 +157,15 @@ def rsi_last(vals, n=14):
 
 # ---------- Market data ----------
 def fetch_candles(token_id, minutes=180, fidelity=1):
-    """1-minute (default) price points for a token as [(ts, price), ...], oldest first."""
+    """1-minute (default) price points for a token as [(ts, price), ...], oldest first.
+    Polymarket moved this endpoint to /v2/prices-history (the old /prices-history now returns
+    410 Gone); try v2 first and fall back to v1 in case v2 also needs adjusting later."""
     now = int(time.time())
-    data = get_json(f"{CLOB}/prices-history", params={
-        "market": token_id, "startTs": now - minutes * 60, "endTs": now, "fidelity": fidelity,
-    })
+    params = {"market": token_id, "startTs": now - minutes * 60, "endTs": now, "fidelity": fidelity}
+    try:
+        data = get_json(f"{CLOB}/v2/prices-history", params=params)
+    except requests.HTTPError:
+        data = get_json(f"{CLOB}/prices-history", params=params)
     pts = data.get("history", data) if isinstance(data, dict) else data
     out = []
     for p in pts:
